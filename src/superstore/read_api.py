@@ -149,7 +149,10 @@ class Gateway:
                                    for t in denied])
                 raise HTTPException(403, f"{who.name} does not have read on table {denied[0].name!r}")
 
-            columns_read = self.lineage.columns_read(conn, req.sql, tables) if tables else {}
+            try:
+                columns_read = self.lineage.columns_read(conn, req.sql, tables) if tables else {}
+            except duckdb.Error as e:  # e.g. a column that does not exist: the user's error
+                raise HTTPException(400, str(e)) from None
 
             resolved: dict[str, int] = {}
             for table in tables:

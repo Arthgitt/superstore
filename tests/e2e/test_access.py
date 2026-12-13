@@ -114,3 +114,9 @@ def test_who_reads_this_table_report(stack):
 
     # Only the owner or an admin may see who reads a table.
     assert httpx.get(f"{stack.read}/v1/tables/{table}/readers", headers=stack.auth(fran_key)).status_code == 403
+
+
+def test_bad_column_is_a_client_error(stack):
+    table = stack.new_table()
+    r = stack.query(f"SELECT no_such_column FROM {table}")
+    assert r.status_code == 400 and "no_such_column" in r.text

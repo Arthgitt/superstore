@@ -1,4 +1,4 @@
-.PHONY: install test e2e up infra down demo
+.PHONY: install test e2e up infra down demo ingest
 
 install:
 	pip install -e ".[dev]"
@@ -24,3 +24,7 @@ down:
 
 demo:
 	./scripts/demo.sh
+
+# Stream synthetic trades and quotes for 30 s and print write-to-visible latency.
+ingest:
+	superstore ingest --duration 30

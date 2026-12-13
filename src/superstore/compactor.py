@@ -27,6 +27,7 @@ import os
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -62,6 +63,8 @@ class Compactor:
         self.meta = meta
         self.blobs = blobs
         self.cfg = cfg or CompactorConfig()
+        self._io_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="compactor-io")
+        self._tables_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compactor-table")
 
     def _read_parquet(self, key: str) -> pa.Table:
         obj = self.blobs.s3.get_object(Bucket=self.blobs.bucket, Key=key)
@@ -91,7 +94,7 @@ class Compactor:
             chosen.append(b)
             rows += b.row_count
 
-        parts = [self._read_parquet(b.key) for b in chosen]
+        parts = list(self._io_pool.map(self._read_parquet, [b.key for b in chosen]))
         _crash_point("after_download")
         new_file = self._write(table_id, parts)
         _crash_point("after_upload")
@@ -118,7 +121,7 @@ class Compactor:
             size += f.size_bytes
         if len(chosen) < 2:
             return None
-        new_file = self._write(table_id, [self._read_parquet(f.key) for f in chosen])
+        new_file = self._write(table_id, list(self._io_pool.map(self._read_parquet, [f.key for f in chosen])))
         _crash_point("merge_after_upload")
         try:
             version = self.meta.publish(table_id, new_file, replaces=chosen)
@@ -129,30 +132,54 @@ class Compactor:
                  len(chosen), new_file.row_count)
         return version
 
-    def run_once(self) -> int:
-        """One pass over every table with pending work. Returns versions published."""
-        published = 0
-        for table_id in self.meta.tables_with_pending():
-            # Drain the backlog for this table before moving on.
+    def compact_pending(self) -> int:
+        """Drain the backlog of every table with pending batches. Tables are
+        compacted in parallel, so a busy table does not hold up the others."""
+        tables = self.meta.tables_with_pending()
+        if not tables:
+            return 0
+
+        def drain(table_id: int) -> int:
+            n = 0
             while self.compact_table(table_id) is not None:
-                published += 1
-        for t in self.meta.list_tables():
-            if self.merge_small_files(t.id) is not None:
-                published += 1
-        return published
+                n += 1
+            return n
 
-    def run_forever(self, interval: float = 0.2, stop: threading.Event | None = None) -> None:
+        return sum(self._tables_pool.map(drain, tables))
+
+    def merge_all(self) -> int:
+        return sum(1 for t in self.meta.list_tables() if self.merge_small_files(t.id) is not None)
+
+    def run_once(self) -> int:
+        """One full pass: publish pending batches, then merge small files.
+        Returns the number of versions published."""
+        return self.compact_pending() + self.merge_all()
+
+    def run_forever(self, interval: float = 0.05, stop: threading.Event | None = None,
+                    merge_interval: float = 1.0) -> None:
+        """Two loops. The freshness loop publishes staged batches and decides
+        write-to-visible latency, so it polls often and does nothing else.
+        Small-file merging rewrites older data and is not latency sensitive,
+        so it runs in its own thread and never delays new batches."""
         stop = stop or threading.Event()
-        log.info("compactor started (interval %.2fs)", interval)
-        while not stop.is_set():
-            try:
-                if self.run_once() == 0:
-                    stop.wait(interval)
-            except Exception:  # noqa: BLE001 - keep the loop alive; the next pass retries
-                log.exception("compaction pass failed")
-                stop.wait(interval * 5)
 
-    def run_in_thread(self, interval: float = 0.2) -> tuple[threading.Thread, threading.Event]:
+        def loop(name: str, step, idle: float) -> None:
+            while not stop.is_set():
+                try:
+                    if step() == 0:
+                        stop.wait(idle)
+                except Exception:  # noqa: BLE001 - keep the loop alive; the next pass retries
+                    log.exception("%s pass failed", name)
+                    stop.wait(idle * 5)
+
+        log.info("compactor started (poll %.2fs, merge every %.1fs)", interval, merge_interval)
+        merger = threading.Thread(target=loop, args=("merge", self.merge_all, merge_interval),
+                                  daemon=True, name="merge")
+        merger.start()
+        loop("compaction", self.compact_pending, interval)
+        merger.join()
+
+    def run_in_thread(self, interval: float = 0.05) -> tuple[threading.Thread, threading.Event]:
         stop = threading.Event()
         t = threading.Thread(target=self.run_forever, args=(interval, stop), daemon=True)
         t.start()
