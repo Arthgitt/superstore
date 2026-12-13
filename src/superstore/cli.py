@@ -65,10 +65,16 @@ def main() -> None:
     args = p.parse_args()
 
     if args.command == "migrate":
+        from .acl import AccessStore
+
         meta = open_meta()
         meta.migrate()
+        admin_key = _env("SUPERSTORE_ADMIN_KEY", "dev-admin-key")
+        if admin_key == "dev-admin-key":
+            log.warning("using the default admin key; set SUPERSTORE_ADMIN_KEY outside local development")
+        AccessStore(meta).ensure_admin("admin", admin_key)
         meta.close()
-        log.info("metadata schema is up to date")
+        log.info("metadata schema is up to date; admin principal ready")
         return
 
     meta, blobs = open_meta(), open_blobs()

@@ -7,13 +7,14 @@ import secrets
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from . import parquet_writer
+from .acl import PRIVILEGES, AccessStore, Principal, auth_dependency
 from .blob import BlobStore
 from .compactor import wait_visible
-from .meta import AlreadyExists, DataFile, MetaStore, NotFound
+from .meta import AlreadyExists, DataFile, MetaStore, NotFound, Table
 from .schema import Column, Schema, SchemaError, valid_ident
 
 MAX_BATCH_ROWS = 1_000_000
@@ -37,8 +38,26 @@ class AppendIn(BaseModel):
     wait_visible: float = Field(default=0, ge=0, le=60)
 
 
+class PrincipalIn(BaseModel):
+    name: str
+    is_admin: bool = False
+
+
+class GrantIn(BaseModel):
+    principal: str
+    privilege: str
+
+
 def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
     app = FastAPI(title="Superstore-lite write API")
+    access = AccessStore(meta)
+    current = auth_dependency(access)
+
+    def get_table(name: str) -> Table:
+        try:
+            return meta.get_table(name)
+        except NotFound as e:
+            raise HTTPException(404, str(e)) from None
 
     @app.get("/healthz")
     def healthz() -> str:
@@ -47,7 +66,8 @@ def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
     # Plain `def` handlers run in FastAPI's thread pool, which suits the
     # blocking database and S3 clients.
     @app.post("/v1/tables", status_code=201)
-    def create_table(req: CreateTableIn) -> dict:
+    def create_table(req: CreateTableIn, who: Principal = Depends(current)) -> dict:
+        """Any principal can create a table and becomes its owner."""
         if not valid_ident(req.name):
             raise HTTPException(400, f"invalid table name {req.name!r}")
         schema = Schema(tuple(Column(c.name, c.type) for c in req.columns))
@@ -56,12 +76,12 @@ def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
         except SchemaError as e:
             raise HTTPException(400, str(e)) from None
         try:
-            return meta.create_table(req.name, schema).to_dict()
+            return meta.create_table(req.name, schema, owner=who.name).to_dict()
         except AlreadyExists as e:
             raise HTTPException(409, str(e)) from None
 
     @app.post("/v1/tables/{name}/append")
-    def append(name: str, req: AppendIn) -> dict:
+    def append(name: str, req: AppendIn, who: Principal = Depends(current)) -> dict:
         """validate -> encode Parquet -> upload to staging -> commit.
 
         The answer means the batch is committed: durable, and ordered after
@@ -75,10 +95,8 @@ def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
         """
         if not 1 <= len(req.rows) <= MAX_BATCH_ROWS:
             raise HTTPException(400, f"batch must have 1 to {MAX_BATCH_ROWS} rows")
-        try:
-            table = meta.get_table(name)
-        except NotFound as e:
-            raise HTTPException(404, str(e)) from None
+        table = get_table(name)
+        access.require(who, table, "write")
 
         seq, duplicate, key = None, False, None
         # Fast path for retries: skip the encode and upload entirely.
@@ -108,5 +126,44 @@ def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
         if key and not duplicate:
             out["staged_file"] = key
         return out
+
+    # ---- access control ---------------------------------------------------
+
+    @app.post("/v1/principals", status_code=201)
+    def create_principal(req: PrincipalIn, who: Principal = Depends(current)) -> dict:
+        """Admins create principals. The API key is returned once and never stored."""
+        if not who.is_admin:
+            raise HTTPException(403, "only admins can create principals")
+        if not valid_ident(req.name):
+            raise HTTPException(400, f"invalid principal name {req.name!r}")
+        if access.principal_exists(req.name):
+            raise HTTPException(409, f"principal {req.name!r} already exists")
+        return {"name": req.name, "is_admin": req.is_admin,
+                "api_key": access.create_principal(req.name, req.is_admin)}
+
+    @app.get("/v1/tables/{name}/grants")
+    def list_grants(name: str, who: Principal = Depends(current)) -> dict:
+        table = get_table(name)
+        access.require_owner(who, table)
+        return {"table": name, "owner": table.owner, "grants": access.list_grants(table)}
+
+    @app.post("/v1/tables/{name}/grants", status_code=201)
+    def grant(name: str, req: GrantIn, who: Principal = Depends(current)) -> dict:
+        table = get_table(name)
+        access.require_owner(who, table)
+        if req.privilege not in PRIVILEGES:
+            raise HTTPException(400, f"privilege must be one of {PRIVILEGES}")
+        if not access.principal_exists(req.principal):
+            raise HTTPException(404, f"principal {req.principal!r} not found")
+        access.grant(table, req.principal, req.privilege, who.name)
+        return {"table": name, "principal": req.principal, "privilege": req.privilege}
+
+    @app.delete("/v1/tables/{name}/grants/{principal}/{privilege}")
+    def revoke(name: str, principal: str, privilege: str, who: Principal = Depends(current)) -> dict:
+        table = get_table(name)
+        access.require_owner(who, table)
+        if not access.revoke(table, principal, privilege):
+            raise HTTPException(404, "no such grant")
+        return {"revoked": True}
 
     return app

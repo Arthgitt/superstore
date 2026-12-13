@@ -58,7 +58,8 @@ def test_wait_visible_with_background_compactor(stack):
 
 def test_bad_rows_are_rejected(stack):
     table = stack.new_table()
-    r = httpx.post(f"{stack.write}/v1/tables/{table}/append", json={"rows": [{"batch": "x", "bogus": 1}]})
+    r = httpx.post(f"{stack.write}/v1/tables/{table}/append", json={"rows": [{"batch": "x", "bogus": 1}]},
+                   headers=stack.auth())
     assert r.status_code == 400 and "unknown column" in r.text
 
 

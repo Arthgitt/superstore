@@ -4,9 +4,12 @@ set -euo pipefail
 W=${WRITE_API:-http://localhost:7001}
 R=${READ_API:-http://localhost:7002}
 T=demo_trades_$(date +%s)
+ADMIN=${SUPERSTORE_ADMIN_KEY:-dev-admin-key}
+KEY=$ADMIN   # the key the helpers below send; switched to the analyst's later
 
-jpost() { curl -sf -H "Content-Type: application/json" -XPOST "$@"; echo; }
-jpost_any() { curl -s -H "Content-Type: application/json" -XPOST "$@"; echo; }
+jpost() { curl -sf -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -XPOST "$@"; echo; }
+jpost_any() { curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -XPOST "$@"; echo; }
+jget() { curl -sf -H "Authorization: Bearer $KEY" "$@"; echo; }
 say() { printf '\n\033[1m# %s\033[0m\n' "$*"; }
 
 say "Create table $T"
@@ -26,7 +29,7 @@ jpost "$W/v1/tables/$T/append" -d '{"idempotency_key":"batch-1","rows":[
   {"ts":"2026-12-12T14:30:00Z","sym":"AAPL","px":201.50,"qty":100},
   {"ts":"2026-12-12T14:30:01Z","sym":"MSFT","px":450.25,"qty":50}]}'
 
-V1=$(curl -sf "$R/v1/tables/$T" | python3 -c 'import json,sys; print(json.load(sys.stdin)["table"]["current_version"])')
+V1=$(curl -sf -H "Authorization: Bearer $KEY" "$R/v1/tables/$T" | python3 -c 'import json,sys; print(json.load(sys.stdin)["table"]["current_version"])')
 
 say "Append batch 2 without waiting: committed (has a seq) but maybe not visible yet"
 jpost "$W/v1/tables/$T/append" -d '{"idempotency_key":"batch-2","rows":[
@@ -40,8 +43,30 @@ say "Same SQL pinned to version $V1 (before batch 2)"
 jpost "$R/v1/query" -d "{\"sql\":\"SELECT sym, sum(qty) AS qty FROM $T GROUP BY sym ORDER BY sym\",\"versions\":{\"$T\":$V1}}"
 
 say "Version history"
-curl -sf "$R/v1/tables/$T"; echo
+jget "$R/v1/tables/$T"
 
 say "Direct file access is refused"
 jpost_any "$R/v1/query" -d "{\"sql\":\"SELECT * FROM read_parquet('/etc/passwd')\"}"
 echo
+
+say "Create an analyst (admin only); the API key is shown once"
+ANALYST=analyst_$(date +%s)
+RESP=$(jpost "$W/v1/principals" -d "{\"name\":\"$ANALYST\"}")
+echo "$RESP"
+ANALYST_KEY=$(echo "$RESP" | python3 -c 'import json,sys; print(json.load(sys.stdin)["api_key"])')
+
+say "The analyst cannot read the table yet"
+KEY=$ANALYST_KEY jpost_any "$R/v1/query" -d "{\"sql\":\"SELECT count(*) FROM $T\"}"
+
+say "The owner grants read"
+jpost "$W/v1/tables/$T/grants" -d "{\"principal\":\"$ANALYST\",\"privilege\":\"read\"}"
+
+say "Now the analyst can query; columns_read shows what the usage log records"
+KEY=$ANALYST_KEY jpost "$R/v1/query" -d "{\"sql\":\"SELECT sym FROM $T WHERE qty > 20\"}"
+
+say "...but still cannot write"
+KEY=$ANALYST_KEY jpost_any "$W/v1/tables/$T/append" -d '{"rows":[{"sym":"X","qty":1}]}'
+
+sleep 1   # usage events are written in the background, in batches
+say "Who reads this table? (owner or admin)"
+jget "$R/v1/tables/$T/readers"

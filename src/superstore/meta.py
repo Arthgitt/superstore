@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS tables (
 );
 ALTER TABLE tables ADD COLUMN IF NOT EXISTS last_seq INT8 NOT NULL DEFAULT 0;
 ALTER TABLE tables ADD COLUMN IF NOT EXISTS visible_seq INT8 NOT NULL DEFAULT 0;
+ALTER TABLE tables ADD COLUMN IF NOT EXISTS owner STRING NULL;
 
 -- One row per committed version of a table. Version 0 is the empty table.
 CREATE TABLE IF NOT EXISTS table_versions (
@@ -109,6 +110,7 @@ class Table:
     created_at: datetime
     last_seq: int = 0
     visible_seq: int = 0
+    owner: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -118,6 +120,7 @@ class Table:
             "current_version": self.current_version,
             "last_seq": self.last_seq,
             "visible_seq": self.visible_seq,
+            "owner": self.owner,
             "created_at": self.created_at.isoformat(),
         }
 
@@ -143,7 +146,7 @@ class StagedBatch:
     size_bytes: int
 
 
-_TABLE_COLS = "id, name, schema, current_version, created_at, last_seq, visible_seq"
+_TABLE_COLS = "id, name, schema, current_version, created_at, last_seq, visible_seq, owner"
 
 
 class MetaStore:
@@ -180,28 +183,37 @@ class MetaStore:
         return rows
 
     def migrate(self) -> None:
+        from .acl import ACL_DDL
+        from .usage import USAGE_DDL
+
         with self.pool.connection() as conn:
-            for stmt in DDL.split(";"):
+            for stmt in (DDL + ACL_DDL + USAGE_DDL).split(";"):
                 if stmt.strip():
                     conn.execute(stmt)
             conn.commit()
 
     # ---- tables -----------------------------------------------------------
 
-    def create_table(self, name: str, schema: Schema) -> Table:
+    def create_table(self, name: str, schema: Schema, owner: str | None = None) -> Table:
+        """Create a table. The owner gets read and write grants in the same
+        transaction, so a new table is never left without anyone who can use it."""
         def tx(cur: psycopg.Cursor) -> dict:
-            cur.execute("INSERT INTO tables (name, schema) VALUES (%s, %s) RETURNING id, created_at",
-                        (name, json.dumps(schema.to_dict())))
+            cur.execute("INSERT INTO tables (name, schema, owner) VALUES (%s, %s, %s) RETURNING id, created_at",
+                        (name, json.dumps(schema.to_dict()), owner))
             row = cur.fetchone()
             cur.execute("INSERT INTO table_versions (table_id, version, kind) VALUES (%s, 0, 'create')",
                         (row["id"],))
+            if owner:
+                for priv in ("read", "write"):
+                    cur.execute("INSERT INTO grants (table_id, principal, privilege, granted_by) "
+                                "VALUES (%s, %s, %s, %s)", (row["id"], owner, priv, owner))
             return row
 
         try:
             row = self.run_tx(tx)
         except pgerr.UniqueViolation:
             raise AlreadyExists(f"table {name!r} already exists") from None
-        return Table(row["id"], name, schema, 0, row["created_at"])
+        return Table(row["id"], name, schema, 0, row["created_at"], owner=owner)
 
     @staticmethod
     def _table(row: dict) -> Table:
@@ -209,7 +221,7 @@ class MetaStore:
         if isinstance(sc, str):
             sc = json.loads(sc)
         return Table(row["id"], row["name"], Schema.from_dict(sc), row["current_version"],
-                     row["created_at"], row["last_seq"], row["visible_seq"])
+                     row["created_at"], row["last_seq"], row["visible_seq"], row["owner"])
 
     def get_table(self, name: str) -> Table:
         row = self._read(f"SELECT {_TABLE_COLS} FROM tables WHERE name = %s", (name,), one=True)

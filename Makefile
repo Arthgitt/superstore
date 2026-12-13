@@ -8,6 +8,7 @@ test:
 
 # Needs the infrastructure containers: make infra
 e2e:
+	docker compose stop compactor write-api read-api 2>/dev/null || true  # tests run their own
 	SUPERSTORE_E2E=1 pytest tests/e2e -v
 
 # Whole stack in Docker (CockroachDB x3, SeaweedFS, write API, read gateway).

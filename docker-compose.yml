@@ -62,6 +62,7 @@ services:
     environment: &env
       SUPERSTORE_META_DSN: postgresql://root@roach1:26257/superstore?sslmode=disable
       SUPERSTORE_S3_ENDPOINT: http://s3:8333
+      SUPERSTORE_ADMIN_KEY: ${SUPERSTORE_ADMIN_KEY:-dev-admin-key}   # change outside local dev
     depends_on:
       roach-init: { condition: service_completed_successfully }
     restart: "no"
