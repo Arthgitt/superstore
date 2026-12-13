@@ -1,6 +1,16 @@
-"""The metadata store: table definitions, versions (snapshots), the data files
-in each version, and idempotency keys. It lives in CockroachDB, so every
-commit is a serializable, Raft-replicated transaction."""
+"""The metadata store: table definitions, staged write batches, versions
+(snapshots), the data files in each version, and idempotency keys. It lives
+in CockroachDB, so every commit is a serializable, Raft-replicated
+transaction.
+
+Two kinds of commit happen here:
+
+- stage_append (write path): a batch is durably committed and given the
+  next sequence number for its table. It is not readable yet.
+- publish (compactor): staged batches are merged into a Parquet file and a
+  new table version that includes them is published. Readers see it from
+  then on.
+"""
 
 from __future__ import annotations
 
@@ -33,27 +43,34 @@ class NoSuchVersion(LookupError):
     pass
 
 
+class PublishConflict(Exception):
+    """Another compactor already published some of these batches or files."""
+
+
 DDL = """
 CREATE TABLE IF NOT EXISTS tables (
     id              INT8        PRIMARY KEY DEFAULT unique_rowid(),
     name            STRING      NOT NULL UNIQUE,
     schema          JSONB       NOT NULL,
     current_version INT8        NOT NULL DEFAULT 0,
+    last_seq        INT8        NOT NULL DEFAULT 0,  -- last staged batch
+    visible_seq     INT8        NOT NULL DEFAULT 0,  -- batches <= this are readable
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE tables ADD COLUMN IF NOT EXISTS last_seq INT8 NOT NULL DEFAULT 0;
+ALTER TABLE tables ADD COLUMN IF NOT EXISTS visible_seq INT8 NOT NULL DEFAULT 0;
 
 -- One row per committed version of a table. Version 0 is the empty table.
 CREATE TABLE IF NOT EXISTS table_versions (
     table_id     INT8        NOT NULL REFERENCES tables (id),
     version      INT8        NOT NULL,
-    kind         STRING      NOT NULL,
+    kind         STRING      NOT NULL,   -- create | compact | merge
     row_count    INT8        NOT NULL DEFAULT 0,
     committed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (table_id, version)
 );
 
 -- A data file is live in versions [added_version, removed_version).
--- Compaction retires small files by setting removed_version.
 CREATE TABLE IF NOT EXISTS data_files (
     table_id        INT8   NOT NULL REFERENCES tables (id),
     file_key        STRING NOT NULL,
@@ -64,14 +81,21 @@ CREATE TABLE IF NOT EXISTS data_files (
     PRIMARY KEY (table_id, file_key)
 );
 
--- Idempotency keys: a retried append returns the original version instead
--- of adding the rows twice.
-CREATE TABLE IF NOT EXISTS appends (
+-- Write batches that are committed (durable, ordered by seq) but may not be
+-- visible yet. compacted_in is the version that made the batch readable.
+-- The unique idempotency key means a retried append is never staged twice.
+CREATE TABLE IF NOT EXISTS staged_batches (
     table_id        INT8        NOT NULL REFERENCES tables (id),
-    idempotency_key STRING      NOT NULL,
-    version         INT8        NOT NULL,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (table_id, idempotency_key)
+    seq             INT8        NOT NULL,
+    file_key        STRING      NOT NULL,
+    row_count       INT8        NOT NULL,
+    size_bytes      INT8        NOT NULL,
+    idempotency_key STRING      NULL,
+    committed_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    compacted_in    INT8        NULL,
+    PRIMARY KEY (table_id, seq),
+    UNIQUE INDEX staged_idem (table_id, idempotency_key),
+    INDEX staged_pending (table_id, seq) WHERE compacted_in IS NULL
 );
 """
 
@@ -83,6 +107,8 @@ class Table:
     schema: Schema
     current_version: int
     created_at: datetime
+    last_seq: int = 0
+    visible_seq: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +116,8 @@ class Table:
             "name": self.name,
             "schema": self.schema.to_dict(),
             "current_version": self.current_version,
+            "last_seq": self.last_seq,
+            "visible_seq": self.visible_seq,
             "created_at": self.created_at.isoformat(),
         }
 
@@ -102,9 +130,20 @@ class DataFile:
 
 
 @dataclass
-class CommitResult:
-    version: int
+class StageResult:
+    seq: int
     duplicate: bool = False
+
+
+@dataclass
+class StagedBatch:
+    seq: int
+    key: str
+    row_count: int
+    size_bytes: int
+
+
+_TABLE_COLS = "id, name, schema, current_version, created_at, last_seq, visible_seq"
 
 
 class MetaStore:
@@ -133,10 +172,21 @@ class MetaStore:
             time.sleep(min(0.5, 0.002 * 2**attempt) * random.random())
         raise RuntimeError("unreachable")
 
+    def _read(self, sql: str, params: tuple = (), one: bool = False) -> Any:
+        with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchone() if one else cur.fetchall()
+            conn.rollback()
+        return rows
+
     def migrate(self) -> None:
         with self.pool.connection() as conn:
-            conn.execute(DDL)
+            for stmt in DDL.split(";"):
+                if stmt.strip():
+                    conn.execute(stmt)
             conn.commit()
+
+    # ---- tables -----------------------------------------------------------
 
     def create_table(self, name: str, schema: Schema) -> Table:
         def tx(cur: psycopg.Cursor) -> dict:
@@ -158,64 +208,139 @@ class MetaStore:
         sc = row["schema"]
         if isinstance(sc, str):
             sc = json.loads(sc)
-        return Table(row["id"], row["name"], Schema.from_dict(sc), row["current_version"], row["created_at"])
+        return Table(row["id"], row["name"], Schema.from_dict(sc), row["current_version"],
+                     row["created_at"], row["last_seq"], row["visible_seq"])
 
     def get_table(self, name: str) -> Table:
-        with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SELECT id, name, schema, current_version, created_at FROM tables WHERE name = %s",
-                        (name,))
-            row = cur.fetchone()
-            conn.rollback()
+        row = self._read(f"SELECT {_TABLE_COLS} FROM tables WHERE name = %s", (name,), one=True)
         if row is None:
             raise NotFound(f"table {name!r} not found")
         return self._table(row)
 
+    def get_table_by_id(self, table_id: int) -> Table:
+        row = self._read(f"SELECT {_TABLE_COLS} FROM tables WHERE id = %s", (table_id,), one=True)
+        if row is None:
+            raise NotFound(f"table id {table_id} not found")
+        return self._table(row)
+
     def list_tables(self) -> list[Table]:
-        with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SELECT id, name, schema, current_version, created_at FROM tables ORDER BY name")
-            rows = cur.fetchall()
-            conn.rollback()
-        return [self._table(r) for r in rows]
+        return [self._table(r) for r in self._read(f"SELECT {_TABLE_COLS} FROM tables ORDER BY name")]
 
-    def lookup_append(self, table_id: int, key: str) -> int | None:
-        """The version an idempotency key was committed in, if any."""
-        with self.pool.connection() as conn:
-            row = conn.execute("SELECT version FROM appends WHERE table_id = %s AND idempotency_key = %s",
-                               (table_id, key)).fetchone()
-            conn.rollback()
-        return row[0] if row else None
+    # ---- write path -------------------------------------------------------
 
-    def commit_append(self, table_id: int, key: str | None, f: DataFile) -> CommitResult:
-        """Atomically make f part of a new table version.
+    def lookup_stage(self, table_id: int, key: str) -> int | None:
+        """The seq an idempotency key was staged as, if any."""
+        row = self._read("SELECT seq FROM staged_batches WHERE table_id = %s AND idempotency_key = %s",
+                         (table_id, key), one=True)
+        return row["seq"] if row else None
+
+    def stage_append(self, table_id: int, key: str | None, f: DataFile) -> StageResult:
+        """Durably commit a batch and give it the table's next sequence number.
 
         Every append to a table reads and updates that table's row in
         `tables`. This orders writes per table, and it is also the single-table
         bottleneck that the benchmarks measure: all commits to one table
         contend on one row, and so on one Raft range.
 
-        If key was already committed nothing changes and duplicate is True;
-        the caller's uploaded file is then an orphan for garbage collection.
+        A seq is assigned and its batch inserted in the same transaction, so
+        once seq N is committed every seq below N is committed too. The
+        compactor relies on this to publish batches strictly in order.
         """
-        def tx(cur: psycopg.Cursor) -> CommitResult:
+        def tx(cur: psycopg.Cursor) -> StageResult:
             if key:
-                cur.execute("SELECT version FROM appends WHERE table_id = %s AND idempotency_key = %s",
+                cur.execute("SELECT seq FROM staged_batches WHERE table_id = %s AND idempotency_key = %s",
                             (table_id, key))
                 row = cur.fetchone()
                 if row:
-                    return CommitResult(row["version"], duplicate=True)
-            cur.execute("SELECT current_version FROM tables WHERE id = %s FOR UPDATE", (table_id,))
-            version = cur.fetchone()["current_version"] + 1
-            cur.execute("INSERT INTO table_versions (table_id, version, kind, row_count) "
-                        "VALUES (%s, %s, 'append', %s)", (table_id, version, f.row_count))
-            cur.execute("INSERT INTO data_files (table_id, file_key, added_version, row_count, size_bytes) "
-                        "VALUES (%s, %s, %s, %s, %s)", (table_id, f.key, version, f.row_count, f.size_bytes))
-            if key:
-                cur.execute("INSERT INTO appends (table_id, idempotency_key, version) VALUES (%s, %s, %s)",
-                            (table_id, key, version))
-            cur.execute("UPDATE tables SET current_version = %s WHERE id = %s", (version, table_id))
-            return CommitResult(version)
+                    return StageResult(row["seq"], duplicate=True)
+            cur.execute("UPDATE tables SET last_seq = last_seq + 1 WHERE id = %s RETURNING last_seq",
+                        (table_id,))
+            seq = cur.fetchone()["last_seq"]
+            cur.execute("""INSERT INTO staged_batches
+                           (table_id, seq, file_key, row_count, size_bytes, idempotency_key)
+                           VALUES (%s, %s, %s, %s, %s, %s)""",
+                        (table_id, seq, f.key, f.row_count, f.size_bytes, key))
+            return StageResult(seq)
 
         return self.run_tx(tx)
+
+    # ---- compactor --------------------------------------------------------
+
+    def tables_with_pending(self) -> list[int]:
+        rows = self._read("SELECT id FROM tables WHERE last_seq > visible_seq ORDER BY id")
+        return [r["id"] for r in rows]
+
+    def pending_batches(self, table_id: int, limit: int) -> list[StagedBatch]:
+        rows = self._read("""SELECT seq, file_key, row_count, size_bytes FROM staged_batches
+                             WHERE table_id = %s AND compacted_in IS NULL
+                             ORDER BY seq LIMIT %s""", (table_id, limit))
+        return [StagedBatch(r["seq"], r["file_key"], r["row_count"], r["size_bytes"]) for r in rows]
+
+    def live_files(self, table_id: int) -> list[DataFile]:
+        rows = self._read("""SELECT file_key, row_count, size_bytes FROM data_files
+                             WHERE table_id = %s AND removed_version IS NULL
+                             ORDER BY added_version, file_key""", (table_id,))
+        return [DataFile(r["file_key"], r["row_count"], r["size_bytes"]) for r in rows]
+
+    def publish(self, table_id: int, new_file: DataFile, *, batches: list[StagedBatch] = (),
+                replaces: list[DataFile] = ()) -> int:
+        """Atomically publish a new table version.
+
+        - batches: staged batches whose rows are in new_file; they become
+          visible and visible_seq moves to the last of them.
+        - replaces: live data files whose rows are in new_file (small-file
+          merging); they leave the snapshot in this version.
+
+        Raises PublishConflict if any batch was already compacted or any file
+        already replaced, which is how two compactors racing on one table are
+        kept from publishing the same rows twice. The loser's file is an
+        orphan for garbage collection.
+        """
+        seqs = [b.seq for b in batches]
+        keys = [f.key for f in replaces]
+
+        def tx(cur: psycopg.Cursor) -> int:
+            cur.execute("SELECT current_version, visible_seq FROM tables WHERE id = %s FOR UPDATE",
+                        (table_id,))
+            t = cur.fetchone()
+            if seqs:
+                if seqs[0] != t["visible_seq"] + 1 or seqs != list(range(seqs[0], seqs[0] + len(seqs))):
+                    raise PublishConflict(f"batches {seqs[0]}..{seqs[-1]} do not follow visible_seq {t['visible_seq']}")
+                cur.execute("""SELECT count(*) AS n FROM staged_batches
+                               WHERE table_id = %s AND seq = ANY(%s) AND compacted_in IS NULL""",
+                            (table_id, seqs))
+                if cur.fetchone()["n"] != len(seqs):
+                    raise PublishConflict("some batches were already compacted")
+            if keys:
+                cur.execute("""SELECT count(*) AS n FROM data_files
+                               WHERE table_id = %s AND file_key = ANY(%s) AND removed_version IS NULL""",
+                            (table_id, keys))
+                if cur.fetchone()["n"] != len(keys):
+                    raise PublishConflict("some files were already replaced")
+
+            version = t["current_version"] + 1
+            kind = "compact" if seqs else "merge"
+            added_rows = sum(b.row_count for b in batches)
+            cur.execute("INSERT INTO table_versions (table_id, version, kind, row_count) VALUES (%s, %s, %s, %s)",
+                        (table_id, version, kind, added_rows))
+            cur.execute("""INSERT INTO data_files (table_id, file_key, added_version, row_count, size_bytes)
+                           VALUES (%s, %s, %s, %s, %s)""",
+                        (table_id, new_file.key, version, new_file.row_count, new_file.size_bytes))
+            if keys:
+                cur.execute("""UPDATE data_files SET removed_version = %s
+                               WHERE table_id = %s AND file_key = ANY(%s)""", (version, table_id, keys))
+            if seqs:
+                cur.execute("""UPDATE staged_batches SET compacted_in = %s
+                               WHERE table_id = %s AND seq = ANY(%s)""", (version, table_id, seqs))
+                cur.execute("UPDATE tables SET current_version = %s, visible_seq = %s WHERE id = %s",
+                            (version, seqs[-1], table_id))
+            else:
+                cur.execute("UPDATE tables SET current_version = %s WHERE id = %s", (version, table_id))
+            return version
+
+        return self.run_tx(tx)
+
+    # ---- read path --------------------------------------------------------
 
     def snapshot(self, table_id: int, version: int) -> list[DataFile]:
         """The files that make up a table at a version. Files are immutable and
@@ -238,11 +363,8 @@ class MetaStore:
         return [DataFile(*r) for r in rows]
 
     def versions(self, table_id: int, limit: int = 20) -> list[dict[str, Any]]:
-        with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("""SELECT version, kind, row_count, committed_at FROM table_versions
-                           WHERE table_id = %s ORDER BY version DESC LIMIT %s""", (table_id, limit))
-            rows = cur.fetchall()
-            conn.rollback()
+        rows = self._read("""SELECT version, kind, row_count, committed_at FROM table_versions
+                             WHERE table_id = %s ORDER BY version DESC LIMIT %s""", (table_id, limit))
         for r in rows:
             r["committed_at"] = r["committed_at"].isoformat()
         return rows

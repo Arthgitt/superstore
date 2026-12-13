@@ -16,8 +16,8 @@ jpost "$W/v1/tables" -d @- <<EOF
   {"name":"px","type":"float64"},{"name":"qty","type":"int64"}]}
 EOF
 
-say "Append batch 1 (becomes version 1)"
-jpost "$W/v1/tables/$T/append" -d '{"idempotency_key":"batch-1","rows":[
+say "Append batch 1 and wait until the compactor makes it readable"
+jpost "$W/v1/tables/$T/append" -d '{"idempotency_key":"batch-1","wait_visible":5,"rows":[
   {"ts":"2026-12-12T14:30:00Z","sym":"AAPL","px":201.50,"qty":100},
   {"ts":"2026-12-12T14:30:01Z","sym":"MSFT","px":450.25,"qty":50}]}'
 
@@ -26,15 +26,18 @@ jpost "$W/v1/tables/$T/append" -d '{"idempotency_key":"batch-1","rows":[
   {"ts":"2026-12-12T14:30:00Z","sym":"AAPL","px":201.50,"qty":100},
   {"ts":"2026-12-12T14:30:01Z","sym":"MSFT","px":450.25,"qty":50}]}'
 
-say "Append batch 2 (version 2)"
+V1=$(curl -sf "$R/v1/tables/$T" | python3 -c 'import json,sys; print(json.load(sys.stdin)["table"]["current_version"])')
+
+say "Append batch 2 without waiting: committed (has a seq) but maybe not visible yet"
 jpost "$W/v1/tables/$T/append" -d '{"idempotency_key":"batch-2","rows":[
   {"ts":"2026-12-12T14:31:00Z","sym":"AAPL","px":202.00,"qty":10}]}'
 
+sleep 1
 say "SQL at the latest version"
 jpost "$R/v1/query" -d "{\"sql\":\"SELECT sym, sum(qty) AS qty, round(avg(px), 2) AS avg_px FROM $T GROUP BY sym ORDER BY sym\"}"
 
-say "Same SQL pinned to version 1"
-jpost "$R/v1/query" -d "{\"sql\":\"SELECT sym, sum(qty) AS qty FROM $T GROUP BY sym ORDER BY sym\",\"versions\":{\"$T\":1}}"
+say "Same SQL pinned to version $V1 (before batch 2)"
+jpost "$R/v1/query" -d "{\"sql\":\"SELECT sym, sum(qty) AS qty FROM $T GROUP BY sym ORDER BY sym\",\"versions\":{\"$T\":$V1}}"
 
 say "Version history"
 curl -sf "$R/v1/tables/$T"; echo

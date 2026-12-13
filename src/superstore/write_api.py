@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from . import parquet_writer
 from .blob import BlobStore
+from .compactor import wait_visible
 from .meta import AlreadyExists, DataFile, MetaStore, NotFound
 from .schema import Column, Schema, SchemaError, valid_ident
 
@@ -31,6 +32,9 @@ class CreateTableIn(BaseModel):
 class AppendIn(BaseModel):
     idempotency_key: str | None = Field(default=None, max_length=200)
     rows: list[dict[str, Any]]
+    # Seconds to wait for the batch to become readable before answering.
+    # 0 (default) answers as soon as the batch is committed.
+    wait_visible: float = Field(default=0, ge=0, le=60)
 
 
 def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
@@ -58,11 +62,16 @@ def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
 
     @app.post("/v1/tables/{name}/append")
     def append(name: str, req: AppendIn) -> dict:
-        """validate -> encode Parquet -> upload -> commit metadata.
+        """validate -> encode Parquet -> upload to staging -> commit.
+
+        The answer means the batch is committed: durable, and ordered after
+        every earlier batch to this table (its seq). It becomes readable once
+        the compactor publishes it, which `visible` reports, and which
+        wait_visible can wait for.
 
         The upload happens before the commit, so a crash between the two
         leaves an unreferenced file (harmless, collected later) but never a
-        version that points at a missing file.
+        staged batch that points at a missing file.
         """
         if not 1 <= len(req.rows) <= MAX_BATCH_ROWS:
             raise HTTPException(400, f"batch must have 1 to {MAX_BATCH_ROWS} rows")
@@ -71,29 +80,33 @@ def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
         except NotFound as e:
             raise HTTPException(404, str(e)) from None
 
+        seq, duplicate, key = None, False, None
         # Fast path for retries: skip the encode and upload entirely.
         if req.idempotency_key:
-            v = meta.lookup_append(table.id, req.idempotency_key)
-            if v is not None:
-                return {"table": name, "version": v, "rows": len(req.rows), "duplicate": True}
+            seq = meta.lookup_stage(table.id, req.idempotency_key)
+            duplicate = seq is not None
 
-        try:
-            arrow = table.schema.to_arrow(req.rows)
-        except SchemaError as e:
-            raise HTTPException(400, str(e)) from None
-        data = parquet_writer.encode(arrow)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        key = f"tables/{table.id}/data/{stamp}-{secrets.token_hex(8)}.parquet"
-        try:
-            blobs.put(key, data)
-        except Exception as e:  # noqa: BLE001 - surface storage failures as 502
-            raise HTTPException(502, f"upload failed: {e}") from None
+        if seq is None:
+            try:
+                arrow = table.schema.to_arrow(req.rows)
+            except SchemaError as e:
+                raise HTTPException(400, str(e)) from None
+            data = parquet_writer.encode(arrow)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+            key = f"tables/{table.id}/staging/{stamp}-{secrets.token_hex(8)}.parquet"
+            try:
+                blobs.put(key, data)
+            except Exception as e:  # noqa: BLE001 - surface storage failures as 502
+                raise HTTPException(502, f"upload failed: {e}") from None
+            res = meta.stage_append(table.id, req.idempotency_key, DataFile(key, arrow.num_rows, len(data)))
+            seq, duplicate = res.seq, res.duplicate
 
-        res = meta.commit_append(table.id, req.idempotency_key,
-                                 DataFile(key, arrow.num_rows, len(data)))
-        out = {"table": name, "version": res.version, "rows": arrow.num_rows, "duplicate": res.duplicate}
-        if not res.duplicate:
-            out["file"] = key
+        visible = (wait_visible(meta, table.id, seq, req.wait_visible) if req.wait_visible
+                   else meta.get_table_by_id(table.id).visible_seq >= seq)
+        out = {"table": name, "seq": seq, "rows": len(req.rows), "duplicate": duplicate,
+               "committed": True, "visible": visible}
+        if key and not duplicate:
+            out["staged_file"] = key
         return out
 
     return app

@@ -3,6 +3,7 @@
     superstore migrate     create the metadata schema in CockroachDB
     superstore write-api   serve the write API (create tables, append rows)
     superstore read-api    serve the SQL read gateway
+    superstore compactor   run the background compactor
 
 Configuration comes from SUPERSTORE_* environment variables.
 """
@@ -58,7 +59,7 @@ def open_blobs() -> BlobStore:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     p = argparse.ArgumentParser(prog="superstore")
-    p.add_argument("command", choices=["migrate", "write-api", "read-api"])
+    p.add_argument("command", choices=["migrate", "write-api", "read-api", "compactor"])
     p.add_argument("--host", default=_env("SUPERSTORE_HOST", "0.0.0.0"))
     p.add_argument("--port", type=int)
     args = p.parse_args()
@@ -71,6 +72,12 @@ def main() -> None:
         return
 
     meta, blobs = open_meta(), open_blobs()
+    if args.command == "compactor":
+        from .compactor import Compactor, CompactorConfig
+
+        cfg = CompactorConfig(min_small_files=int(_env("SUPERSTORE_MIN_SMALL_FILES", "8")))
+        Compactor(meta, blobs, cfg).run_forever(interval=float(_env("SUPERSTORE_COMPACT_INTERVAL", "0.2")))
+        return
     if args.command == "write-api":
         from .write_api import create_app
 

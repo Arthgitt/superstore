@@ -1,7 +1,7 @@
 # Local Superstore-lite stack:
 #   - 3-node CockroachDB cluster for metadata (tables, versions, file lists)
 #   - SeaweedFS as the S3-compatible object store for Parquet files
-#   - the write API and the SQL read gateway
+#   - the write API, the background compactor and the SQL read gateway
 name: superstore-lite
 
 x-roach: &roach
@@ -71,6 +71,15 @@ services:
     command: write-api
     environment: *env
     ports: ["7001:7001"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      s3: { condition: service_started }
+
+  compactor:
+    image: superstore-lite:dev
+    command: compactor
+    environment: *env
+    restart: unless-stopped
     depends_on:
       migrate: { condition: service_completed_successfully }
       s3: { condition: service_started }
