@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Walks through the main features against a running stack (docker compose up -d).
+set -euo pipefail
+W=${WRITE_API:-http://localhost:7001}
+R=${READ_API:-http://localhost:7002}
+T=demo_trades_$(date +%s)
+
+jpost() { curl -sf -H "Content-Type: application/json" -XPOST "$@"; echo; }
+jpost_any() { curl -s -H "Content-Type: application/json" -XPOST "$@"; echo; }
+say() { printf '\n\033[1m# %s\033[0m\n' "$*"; }
+
+say "Create table $T"
+jpost "$W/v1/tables" -d @- <<EOF
+{"name":"$T","columns":[
+  {"name":"ts","type":"timestamp"},{"name":"sym","type":"string"},
+  {"name":"px","type":"float64"},{"name":"qty","type":"int64"}]}
+EOF
+
+say "Append batch 1 (becomes version 1)"
+jpost "$W/v1/tables/$T/append" -d '{"idempotency_key":"batch-1","rows":[
+  {"ts":"2026-12-12T14:30:00Z","sym":"AAPL","px":201.50,"qty":100},
+  {"ts":"2026-12-12T14:30:01Z","sym":"MSFT","px":450.25,"qty":50}]}'
+
+say "Retry batch 1 with the same idempotency key (no new version, no double count)"
+jpost "$W/v1/tables/$T/append" -d '{"idempotency_key":"batch-1","rows":[
+  {"ts":"2026-12-12T14:30:00Z","sym":"AAPL","px":201.50,"qty":100},
+  {"ts":"2026-12-12T14:30:01Z","sym":"MSFT","px":450.25,"qty":50}]}'
+
+say "Append batch 2 (version 2)"
+jpost "$W/v1/tables/$T/append" -d '{"idempotency_key":"batch-2","rows":[
+  {"ts":"2026-12-12T14:31:00Z","sym":"AAPL","px":202.00,"qty":10}]}'
+
+say "SQL at the latest version"
+jpost "$R/v1/query" -d "{\"sql\":\"SELECT sym, sum(qty) AS qty, round(avg(px), 2) AS avg_px FROM $T GROUP BY sym ORDER BY sym\"}"
+
+say "Same SQL pinned to version 1"
+jpost "$R/v1/query" -d "{\"sql\":\"SELECT sym, sum(qty) AS qty FROM $T GROUP BY sym ORDER BY sym\",\"versions\":{\"$T\":1}}"
+
+say "Version history"
+curl -sf "$R/v1/tables/$T"; echo
+
+say "Direct file access is refused"
+jpost_any "$R/v1/query" -d "{\"sql\":\"SELECT * FROM read_parquet('/etc/passwd')\"}"
+echo

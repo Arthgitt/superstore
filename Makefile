@@ -1,0 +1,25 @@
+.PHONY: install test e2e up infra down demo
+
+install:
+	pip install -e ".[dev]"
+
+test:
+	pytest -q --ignore=tests/e2e
+
+# Needs the infrastructure containers: make infra
+e2e:
+	SUPERSTORE_E2E=1 pytest tests/e2e -v
+
+# Whole stack in Docker (CockroachDB x3, SeaweedFS, write API, read gateway).
+up:
+	docker compose up -d --build
+
+# Only CockroachDB and the object store, for running the services from source.
+infra:
+	docker compose up -d roach1 roach2 roach3 roach-init s3
+
+down:
+	docker compose down
+
+demo:
+	./scripts/demo.sh

@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "superstore",
+      "credentials": [{ "accessKey": "superstore", "secretKey": "superstore-secret" }],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

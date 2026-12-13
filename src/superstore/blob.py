@@ -1,0 +1,61 @@
+"""Immutable data files in an S3-compatible object store (SeaweedFS locally;
+MinIO, Garage or AWS S3 work the same way)."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from dataclasses import dataclass
+
+import boto3
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import ClientError
+
+
+@dataclass
+class S3Config:
+    endpoint: str = "http://localhost:8333"
+    access_key: str = "superstore"
+    secret_key: str = "superstore-secret"
+    bucket: str = "superstore"
+
+
+class BlobStore:
+    def __init__(self, cfg: S3Config):
+        self.bucket = cfg.bucket
+        self.s3 = boto3.client(
+            "s3",
+            endpoint_url=cfg.endpoint,
+            aws_access_key_id=cfg.access_key,
+            aws_secret_access_key=cfg.secret_key,
+            region_name="us-east-1",
+            config=BotoConfig(s3={"addressing_style": "path"}, retries={"max_attempts": 5}),
+        )
+
+    def ensure_bucket(self) -> None:
+        try:
+            self.s3.head_bucket(Bucket=self.bucket)
+        except ClientError:
+            self.s3.create_bucket(Bucket=self.bucket)
+
+    def put(self, key: str, data: bytes) -> None:
+        """Keys are never reused, so a file never changes once written."""
+        self.s3.put_object(Bucket=self.bucket, Key=key, Body=data,
+                           ContentType="application/vnd.apache.parquet")
+
+    def download(self, key: str, path: str) -> None:
+        """Download to a temp file, then rename, so a concurrent reader never
+        sees a partial file."""
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".dl-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                self.s3.download_fileobj(self.bucket, key, f)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
