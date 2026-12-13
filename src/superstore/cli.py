@@ -5,6 +5,7 @@
     superstore read-api    serve the SQL read gateway
     superstore compactor   run the background compactor
     superstore ingest      stream synthetic trades and quotes, report latency
+    superstore bench-commits  measure metadata commit throughput (plain vs group commit)
 
 Configuration comes from SUPERSTORE_* environment variables.
 """
@@ -60,7 +61,7 @@ def open_blobs() -> BlobStore:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     p = argparse.ArgumentParser(prog="superstore")
-    p.add_argument("command", choices=["migrate", "write-api", "read-api", "compactor", "ingest"])
+    p.add_argument("command", choices=["migrate", "write-api", "read-api", "compactor", "ingest", "bench-commits"])
     p.add_argument("--host", default=_env("SUPERSTORE_HOST", "0.0.0.0"))
     p.add_argument("--port", type=int)
     g = p.add_argument_group("ingest")
@@ -75,6 +76,15 @@ def main() -> None:
     g.add_argument("--quotes-table", default="live_quotes")
     g.add_argument("--producer", default="feed-1", help="producer id used in idempotency keys")
     g.add_argument("--json", action="store_true", help="print the report as JSON")
+    b = p.add_argument_group("bench-commits")
+    b.add_argument("--modes", default="plain,group")
+    b.add_argument("--table-counts", default="1,100")
+    b.add_argument("--writers", default="1,4,16,64")
+    b.add_argument("--seconds", type=float, default=10, help="measured seconds per point")
+    b.add_argument("--warmup", type=float, default=3, help="unmeasured seconds before each point")
+    b.add_argument("--repeat", type=int, default=3, help="runs per point; the median run is reported")
+    b.add_argument("--settle", type=float, default=60, help="unmeasured seconds of load on new tables")
+    b.add_argument("--out", help="also write the results as JSON to this file")
     args = p.parse_args()
 
     if args.command == "ingest":
@@ -106,6 +116,45 @@ def main() -> None:
         return
 
     meta, blobs = open_meta(), open_blobs()
+    if args.command == "bench-commits":
+        import json
+
+        from .bench import CommitBench, markdown
+
+        ints = lambda v: [int(x) for x in v.split(",")]  # noqa: E731
+        writers = ints(args.writers)
+        meta.close()
+        meta = MetaStore(_env("SUPERSTORE_META_DSN", "postgresql://root@localhost:26257/superstore?sslmode=disable"),
+                         max_size=max(writers) + 8)
+        bench = CommitBench(meta, blobs)
+        points = []
+        log.info("each table set first gets %.0fs of unmeasured load to settle", args.settle)
+        try:
+            for n_tables in ints(args.table_counts):
+                tables = bench.make_tables(n_tables)
+                # New tables start with their range leases wherever CockroachDB put
+                # them; give the cluster time to settle before measuring anything.
+                # Lease placement in particular takes tens of seconds to follow the load.
+                bench.run_point("plain", tables, 4, args.settle, warmup=0)
+                # Modes alternate at each writer count so both see the same cluster state.
+                # Results on a shared laptop-sized cluster are noisy, so each point
+                # runs several times (modes interleaved) and the median is kept.
+                runs: dict[tuple[str, int], list] = {}
+                for _ in range(args.repeat):
+                    for w in writers:
+                        for mode in args.modes.split(","):
+                            pt = bench.run_point(mode, tables, w, args.seconds, warmup=args.warmup)
+                            log.info("%s", pt.row())
+                            runs.setdefault((mode, w), []).append(pt)
+                for rs in runs.values():
+                    points.append(sorted(rs, key=lambda p: p.rate)[len(rs) // 2])
+        finally:
+            bench.cleanup()
+        print(markdown(points))
+        if args.out:
+            with open(args.out, "w") as f:
+                json.dump([pt.row() for pt in points], f, indent=2)
+        return
     if args.command == "compactor":
         from .compactor import Compactor, CompactorConfig
 
@@ -115,7 +164,8 @@ def main() -> None:
     if args.command == "write-api":
         from .write_api import create_app
 
-        app, port = create_app(meta, blobs), args.port or int(_env("SUPERSTORE_WRITE_PORT", "7001"))
+        group = _env("SUPERSTORE_GROUP_COMMIT", "on").lower() not in ("off", "0", "false")
+        app, port = create_app(meta, blobs, group_commit=group), args.port or int(_env("SUPERSTORE_WRITE_PORT", "7001"))
     else:
         from .read_api import create_app
 

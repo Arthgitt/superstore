@@ -276,6 +276,61 @@ class MetaStore:
 
         return self.run_tx(tx)
 
+    def stage_append_many(self, table_id: int, items: list[tuple[str | None, DataFile]]) -> list[StageResult]:
+        """Stage several batches for one table in a single transaction.
+
+        This is what group commit uses: N waiting appends cost one round of
+        consensus and one update of the table row instead of N. Sequence
+        numbers are handed out in list order, so arrival order is kept.
+        Idempotency still holds per item: keys already staged (or repeated
+        within the list) get their existing seq back and stage nothing.
+        """
+        keys = [k for k, _ in items if k]
+
+        def tx(cur: psycopg.Cursor) -> list[StageResult]:
+            known: dict[str, int] = {}
+            if keys:
+                cur.execute("SELECT idempotency_key, seq FROM staged_batches "
+                            "WHERE table_id = %s AND idempotency_key = ANY(%s)", (table_id, keys))
+                known = {r["idempotency_key"]: r["seq"] for r in cur.fetchall()}
+            # Decide, item by item, whether it is new or a repeat of a known key.
+            fresh: list[tuple[str | None, DataFile]] = []
+            slot: list[int | str] = []      # index into fresh, or the repeated key
+            seen: set[str] = set()
+            for k, f in items:
+                if k and k in known:
+                    slot.append(k)
+                elif k and k in seen:
+                    slot.append(k)          # repeated within this group
+                else:
+                    if k:
+                        seen.add(k)
+                    slot.append(len(fresh))
+                    fresh.append((k, f))
+            first = 0
+            if fresh:
+                cur.execute("UPDATE tables SET last_seq = last_seq + %s WHERE id = %s RETURNING last_seq",
+                            (len(fresh), table_id))
+                first = cur.fetchone()["last_seq"] - len(fresh) + 1
+                cur.execute(
+                    """INSERT INTO staged_batches
+                       (table_id, seq, file_key, row_count, size_bytes, idempotency_key)
+                       SELECT %s, * FROM unnest(%s::INT8[], %s::STRING[], %s::INT8[], %s::INT8[], %s::STRING[])""",
+                    (table_id, list(range(first, first + len(fresh))), [f.key for _, f in fresh],
+                     [f.row_count for _, f in fresh], [f.size_bytes for _, f in fresh], [k for k, _ in fresh]))
+            for i, (k, _) in enumerate(fresh):
+                if k:
+                    known.setdefault(k, first + i)
+            out = []
+            for sl in slot:
+                if isinstance(sl, int):
+                    out.append(StageResult(first + sl))
+                else:
+                    out.append(StageResult(known[sl], duplicate=True))
+            return out
+
+        return self.run_tx(tx)
+
     # ---- compactor --------------------------------------------------------
 
     def tables_with_pending(self) -> list[int]:

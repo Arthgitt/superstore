@@ -14,6 +14,7 @@ from . import parquet_writer
 from .acl import PRIVILEGES, AccessStore, Principal, auth_dependency
 from .blob import BlobStore
 from .compactor import wait_visible
+from .groupcommit import GroupCommitter
 from .meta import AlreadyExists, DataFile, MetaStore, NotFound, Table
 from .schema import Column, Schema, SchemaError, valid_ident
 
@@ -48,8 +49,12 @@ class GrantIn(BaseModel):
     privilege: str
 
 
-def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
+def create_app(meta: MetaStore, blobs: BlobStore, group_commit: bool = True) -> FastAPI:
+    """group_commit batches concurrent appends to the same table into one
+    metadata transaction (see groupcommit.py). Turn it off only to compare."""
     app = FastAPI(title="Superstore-lite write API")
+    committer = GroupCommitter(meta) if group_commit else None
+    app.state.committer = committer
     access = AccessStore(meta)
     current = auth_dependency(access)
 
@@ -116,7 +121,9 @@ def create_app(meta: MetaStore, blobs: BlobStore) -> FastAPI:
                 blobs.put(key, data)
             except Exception as e:  # noqa: BLE001 - surface storage failures as 502
                 raise HTTPException(502, f"upload failed: {e}") from None
-            res = meta.stage_append(table.id, req.idempotency_key, DataFile(key, arrow.num_rows, len(data)))
+            f = DataFile(key, arrow.num_rows, len(data))
+            res = (committer.stage(table.id, req.idempotency_key, f) if committer
+                   else meta.stage_append(table.id, req.idempotency_key, f))
             seq, duplicate = res.seq, res.duplicate
 
         visible = (wait_visible(meta, table.id, seq, req.wait_visible) if req.wait_visible

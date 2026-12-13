@@ -1,4 +1,4 @@
-.PHONY: install test e2e up infra down demo ingest
+.PHONY: install test e2e up infra down demo ingest bench
 
 install:
 	pip install -e ".[dev]"
@@ -28,3 +28,8 @@ demo:
 # Stream synthetic trades and quotes for 30 s and print write-to-visible latency.
 ingest:
 	superstore ingest --duration 30
+
+# Metadata commit throughput, plain vs group commit (stop the compactor first).
+bench:
+	docker compose stop compactor
+	superstore bench-commits --out bench-results.json
