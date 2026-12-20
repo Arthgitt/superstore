@@ -43,6 +43,10 @@ class NoSuchVersion(LookupError):
     pass
 
 
+class VersionExpired(NoSuchVersion):
+    """The version needs a data file that garbage collection already deleted."""
+
+
 class PublishConflict(Exception):
     """Another compactor already published some of these batches or files."""
 
@@ -81,6 +85,10 @@ CREATE TABLE IF NOT EXISTS data_files (
     size_bytes      INT8   NOT NULL,
     PRIMARY KEY (table_id, file_key)
 );
+-- Set once garbage collection has deleted the object of a replaced file.
+ALTER TABLE data_files ADD COLUMN IF NOT EXISTS purged_at TIMESTAMPTZ NULL;
+CREATE INDEX IF NOT EXISTS data_files_gc ON data_files (table_id, removed_version)
+    WHERE removed_version IS NOT NULL AND purged_at IS NULL;
 
 -- Write batches that are committed (durable, ordered by seq) but may not be
 -- visible yet. compacted_in is the version that made the batch readable.
@@ -95,9 +103,16 @@ CREATE TABLE IF NOT EXISTS staged_batches (
     committed_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     compacted_in    INT8        NULL,
     PRIMARY KEY (table_id, seq),
-    UNIQUE INDEX staged_idem (table_id, idempotency_key),
-    INDEX staged_pending (table_id, seq) WHERE compacted_in IS NULL
+    UNIQUE INDEX staged_idem (table_id, idempotency_key)
 );
+-- Pending batches are the ones with seq > tables.visible_seq, which the
+-- primary key already finds. An index over them only cost appends a write.
+DROP INDEX IF EXISTS staged_batches@staged_pending;
+-- Set once garbage collection has deleted the staging object of a batch that
+-- was compacted. The row itself stays: it holds the idempotency key.
+ALTER TABLE staged_batches ADD COLUMN IF NOT EXISTS staging_purged_at TIMESTAMPTZ NULL;
+CREATE INDEX IF NOT EXISTS staged_gc ON staged_batches (table_id, compacted_in)
+    WHERE compacted_in IS NOT NULL AND staging_purged_at IS NULL;
 """
 
 
@@ -246,35 +261,79 @@ class MetaStore:
                          (table_id, key), one=True)
         return row["seq"] if row else None
 
+    def _statement(self, sql: str, params: dict, max_retries: int = 20) -> list[tuple]:
+        """Run one statement as its own (implicit) transaction.
+
+        A single statement is one round trip, where BEGIN, statements and
+        COMMIT are one each, and CockroachDB can retry it on the server when
+        it hits a conflict before any result has been sent. Conflicts it
+        cannot retry come back as 40001 and are retried here."""
+        for attempt in range(max_retries):
+            with self.pool.connection() as conn:
+                conn.autocommit = True
+                try:
+                    return conn.execute(sql, params).fetchall()
+                except pgerr.SerializationFailure:
+                    if attempt == max_retries - 1:
+                        raise
+                finally:
+                    conn.autocommit = False
+            time.sleep(min(0.5, 0.002 * 2**attempt) * random.random())
+        raise RuntimeError("unreachable")
+
+    # The whole append is one statement: look up the idempotency key, bump the
+    # table's last_seq unless the key was seen, and insert the batch with the
+    # new seq. Every append to a table still updates that table's row in
+    # `tables`, which orders writes per table, and it is also the single-table
+    # bottleneck that the benchmarks measure: all commits to one table contend
+    # on one row. A seq is assigned and its batch inserted atomically, so once
+    # seq N is committed every seq below N is committed too. The compactor
+    # relies on this to publish batches strictly in order.
+    _STAGE_ONE = """
+        WITH dup AS (SELECT seq FROM staged_batches
+                     WHERE table_id = %(t)s AND idempotency_key = %(k)s),
+             bump AS (UPDATE tables SET last_seq = last_seq + 1
+                      WHERE id = %(t)s AND NOT EXISTS (SELECT 1 FROM dup)
+                      RETURNING last_seq),
+             ins AS (INSERT INTO staged_batches
+                         (table_id, seq, file_key, row_count, size_bytes, idempotency_key)
+                     SELECT %(t)s, last_seq, %(f)s, %(r)s, %(b)s, %(k)s FROM bump
+                     RETURNING seq)
+        SELECT seq, false FROM ins UNION ALL SELECT seq, true FROM dup"""
+
     def stage_append(self, table_id: int, key: str | None, f: DataFile) -> StageResult:
-        """Durably commit a batch and give it the table's next sequence number.
+        """Durably commit a batch and give it the table's next sequence number."""
+        params = {"t": table_id, "k": key, "f": f.key, "r": f.row_count, "b": f.size_bytes}
+        for _ in range(3):
+            try:
+                rows = self._statement(self._STAGE_ONE, params)
+            except pgerr.UniqueViolation:
+                continue  # the same key was staged concurrently; the next try finds it
+            if not rows:
+                raise NotFound(f"table id {table_id} not found")
+            return StageResult(rows[0][0], duplicate=rows[0][1])
+        raise RuntimeError(f"idempotency key {key!r} kept conflicting")
 
-        Every append to a table reads and updates that table's row in
-        `tables`. This orders writes per table, and it is also the single-table
-        bottleneck that the benchmarks measure: all commits to one table
-        contend on one row, and so on one Raft range.
-
-        A seq is assigned and its batch inserted in the same transaction, so
-        once seq N is committed every seq below N is committed too. The
-        compactor relies on this to publish batches strictly in order.
-        """
-        def tx(cur: psycopg.Cursor) -> StageResult:
-            if key:
-                cur.execute("SELECT seq FROM staged_batches WHERE table_id = %s AND idempotency_key = %s",
-                            (table_id, key))
-                row = cur.fetchone()
-                if row:
-                    return StageResult(row["seq"], duplicate=True)
-            cur.execute("UPDATE tables SET last_seq = last_seq + 1 WHERE id = %s RETURNING last_seq",
-                        (table_id,))
-            seq = cur.fetchone()["last_seq"]
-            cur.execute("""INSERT INTO staged_batches
-                           (table_id, seq, file_key, row_count, size_bytes, idempotency_key)
-                           VALUES (%s, %s, %s, %s, %s, %s)""",
-                        (table_id, seq, f.key, f.row_count, f.size_bytes, key))
-            return StageResult(seq)
-
-        return self.run_tx(tx)
+    # Group commit: the same as _STAGE_ONE for a list of batches, in one
+    # statement. Keys already staged are left out; the rest get consecutive
+    # seqs in list order (ord).
+    _STAGE_MANY = """
+        WITH items AS (SELECT * FROM unnest(%(ord)s::INT8[], %(k)s::STRING[], %(f)s::STRING[],
+                                            %(r)s::INT8[], %(b)s::INT8[]) AS u (ord, k, f, r, b)),
+             dup AS (SELECT idempotency_key AS k, seq FROM staged_batches
+                     WHERE table_id = %(t)s AND idempotency_key = ANY(%(k)s::STRING[])),
+             fresh AS (SELECT * FROM items WHERE k IS NULL OR k NOT IN (SELECT k FROM dup)),
+             n AS (SELECT count(*) AS c FROM fresh),
+             bump AS (UPDATE tables SET last_seq = last_seq + (SELECT c FROM n)
+                      WHERE id = %(t)s AND (SELECT c FROM n) > 0
+                      RETURNING last_seq),
+             ins AS (INSERT INTO staged_batches
+                         (table_id, seq, file_key, row_count, size_bytes, idempotency_key)
+                     SELECT %(t)s, bump.last_seq - n.c + row_number() OVER (ORDER BY fresh.ord),
+                            fresh.f, fresh.r, fresh.b, fresh.k
+                     FROM fresh, bump, n
+                     RETURNING seq)
+        SELECT NULL::STRING, seq FROM ins UNION ALL SELECT k, seq FROM dup"""
 
     def stage_append_many(self, table_id: int, items: list[tuple[str | None, DataFile]]) -> list[StageResult]:
         """Stage several batches for one table in a single transaction.
@@ -285,51 +344,43 @@ class MetaStore:
         Idempotency still holds per item: keys already staged (or repeated
         within the list) get their existing seq back and stage nothing.
         """
-        keys = [k for k, _ in items if k]
+        # A key repeated within the list is staged once, at its first position.
+        unique: list[tuple[str | None, DataFile]] = []
+        seen: set[str] = set()
+        for k, f in items:
+            if k is None or k not in seen:
+                unique.append((k, f))
+                if k is not None:
+                    seen.add(k)
+        params = {"t": table_id, "ord": list(range(len(unique))), "k": [k for k, _ in unique],
+                  "f": [f.key for _, f in unique], "r": [f.row_count for _, f in unique],
+                  "b": [f.size_bytes for _, f in unique]}
+        for _ in range(3):
+            try:
+                rows = self._statement(self._STAGE_MANY, params)
+                break
+            except pgerr.UniqueViolation:
+                continue  # some key was staged concurrently; the next try finds it
+        else:
+            raise RuntimeError("idempotency keys kept conflicting")
 
-        def tx(cur: psycopg.Cursor) -> list[StageResult]:
-            known: dict[str, int] = {}
-            if keys:
-                cur.execute("SELECT idempotency_key, seq FROM staged_batches "
-                            "WHERE table_id = %s AND idempotency_key = ANY(%s)", (table_id, keys))
-                known = {r["idempotency_key"]: r["seq"] for r in cur.fetchall()}
-            # Decide, item by item, whether it is new or a repeat of a known key.
-            fresh: list[tuple[str | None, DataFile]] = []
-            slot: list[int | str] = []      # index into fresh, or the repeated key
-            seen: set[str] = set()
-            for k, f in items:
-                if k and k in known:
-                    slot.append(k)
-                elif k and k in seen:
-                    slot.append(k)          # repeated within this group
-                else:
-                    if k:
-                        seen.add(k)
-                    slot.append(len(fresh))
-                    fresh.append((k, f))
-            first = 0
-            if fresh:
-                cur.execute("UPDATE tables SET last_seq = last_seq + %s WHERE id = %s RETURNING last_seq",
-                            (len(fresh), table_id))
-                first = cur.fetchone()["last_seq"] - len(fresh) + 1
-                cur.execute(
-                    """INSERT INTO staged_batches
-                       (table_id, seq, file_key, row_count, size_bytes, idempotency_key)
-                       SELECT %s, * FROM unnest(%s::INT8[], %s::STRING[], %s::INT8[], %s::INT8[], %s::STRING[])""",
-                    (table_id, list(range(first, first + len(fresh))), [f.key for _, f in fresh],
-                     [f.row_count for _, f in fresh], [f.size_bytes for _, f in fresh], [k for k, _ in fresh]))
-            for i, (k, _) in enumerate(fresh):
-                if k:
-                    known.setdefault(k, first + i)
-            out = []
-            for sl in slot:
-                if isinstance(sl, int):
-                    out.append(StageResult(first + sl))
-                else:
-                    out.append(StageResult(known[sl], duplicate=True))
-            return out
-
-        return self.run_tx(tx)
+        known = {k: seq for k, seq in rows if k is not None}
+        new_seqs = iter(sorted(seq for k, seq in rows if k is None))
+        first_seq: dict[str, int] = {}
+        out = []
+        for k, _ in items:
+            if k is not None and k in known:
+                out.append(StageResult(known[k], duplicate=True))
+            elif k is not None and k in first_seq:
+                out.append(StageResult(first_seq[k], duplicate=True))   # repeated within this group
+            else:
+                seq = next(new_seqs, None)
+                if seq is None:
+                    raise NotFound(f"table id {table_id} not found")
+                if k is not None:
+                    first_seq[k] = seq
+                out.append(StageResult(seq))
+        return out
 
     # ---- compactor --------------------------------------------------------
 
@@ -339,8 +390,8 @@ class MetaStore:
 
     def pending_batches(self, table_id: int, limit: int) -> list[StagedBatch]:
         rows = self._read("""SELECT seq, file_key, row_count, size_bytes FROM staged_batches
-                             WHERE table_id = %s AND compacted_in IS NULL
-                             ORDER BY seq LIMIT %s""", (table_id, limit))
+                             WHERE table_id = %s AND seq > (SELECT visible_seq FROM tables WHERE id = %s)
+                             ORDER BY seq LIMIT %s""", (table_id, table_id, limit))
         return [StagedBatch(r["seq"], r["file_key"], r["row_count"], r["size_bytes"]) for r in rows]
 
     def live_files(self, table_id: int) -> list[DataFile]:
@@ -421,13 +472,57 @@ class MetaStore:
                 conn.rollback()
                 raise NoSuchVersion(version)
             rows = conn.execute(
-                """SELECT file_key, row_count, size_bytes FROM data_files
+                """SELECT file_key, row_count, size_bytes, purged_at IS NOT NULL FROM data_files
                    WHERE table_id = %s AND added_version <= %s
                      AND (removed_version IS NULL OR removed_version > %s)
                    ORDER BY added_version, file_key""",
                 (table_id, version, version)).fetchall()
             conn.rollback()
-        return [DataFile(*r) for r in rows]
+        if any(r[3] for r in rows):
+            raise VersionExpired(version)
+        return [DataFile(*r[:3]) for r in rows]
+
+    # ---- garbage collection -----------------------------------------------
+
+    def gc_candidates(self, grace_seconds: float, limit: int = 1000) -> tuple[list[tuple[int, str]],
+                                                                              list[tuple[int, int, str]]]:
+        """Objects that no new query can need, and no running query should.
+
+        - data files replaced by a merge: only versions before the merge read
+          them;
+        - staging files of compacted batches: their rows are in a data file.
+
+        Both only once the version that made them unneeded committed more than
+        grace_seconds ago, so a query that resolved its snapshot before that
+        version still has grace_seconds to fetch its files. Older versions
+        that need a deleted file stop being readable (VersionExpired), so the
+        grace period is also how far back time travel reaches after a merge.
+        """
+        data = self._read("""SELECT d.table_id, d.file_key FROM data_files AS d
+                             JOIN table_versions AS v ON v.table_id = d.table_id AND v.version = d.removed_version
+                             WHERE d.removed_version IS NOT NULL AND d.purged_at IS NULL
+                               AND v.committed_at < now() - %s * INTERVAL '1 second'
+                             LIMIT %s""", (grace_seconds, limit))
+        # compacted_in = 0 marks batches that were never compacted into a file
+        # (the commit benchmark uses it); their objects are not ours to delete.
+        staging = self._read("""SELECT s.table_id, s.seq, s.file_key FROM staged_batches AS s
+                                JOIN table_versions AS v ON v.table_id = s.table_id AND v.version = s.compacted_in
+                                WHERE s.compacted_in > 0 AND s.staging_purged_at IS NULL
+                                  AND v.committed_at < now() - %s * INTERVAL '1 second'
+                                LIMIT %s""", (grace_seconds, limit))
+        return ([(r["table_id"], r["file_key"]) for r in data],
+                [(r["table_id"], r["seq"], r["file_key"]) for r in staging])
+
+    def mark_purged(self, data: list[tuple[int, str]], staging: list[tuple[int, int, str]]) -> None:
+        def tx(cur: psycopg.Cursor) -> None:
+            for table_id, key in data:
+                cur.execute("UPDATE data_files SET purged_at = now() WHERE table_id = %s AND file_key = %s",
+                            (table_id, key))
+            for table_id, seq, _ in staging:
+                cur.execute("UPDATE staged_batches SET staging_purged_at = now() WHERE table_id = %s AND seq = %s",
+                            (table_id, seq))
+
+        self.run_tx(tx)
 
     def versions(self, table_id: int, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._read("""SELECT version, kind, row_count, committed_at FROM table_versions

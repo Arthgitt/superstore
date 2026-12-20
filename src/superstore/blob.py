@@ -59,3 +59,8 @@ class BlobStore:
             except FileNotFoundError:
                 pass
             raise
+
+    def delete(self, key: str) -> None:
+        """Deleting a key that is already gone is not an error, so a garbage
+        collection pass that died half way can simply run again."""
+        self.s3.delete_object(Bucket=self.bucket, Key=key)

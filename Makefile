@@ -1,4 +1,4 @@
-.PHONY: install test e2e up infra down demo ingest bench
+.PHONY: install test e2e up infra down reset demo ingest bench
 
 install:
 	pip install -e ".[dev]"
@@ -21,6 +21,14 @@ infra:
 
 down:
 	docker compose down
+
+# Wipe all data and start a fresh cluster. CockroachDB without a license key
+# limits a cluster to 5 open transactions once it is 7 days old, which breaks
+# the benchmarks; a fresh local cluster starts a new 7 days.
+reset:
+	docker compose down -v
+	docker compose up -d roach1 roach2 roach3 roach-init s3
+	docker compose run --rm migrate
 
 demo:
 	./scripts/demo.sh

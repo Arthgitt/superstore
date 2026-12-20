@@ -41,9 +41,20 @@ def _retry(what: str, fn, attempts: int = 30, delay: float = 2.0):
             time.sleep(delay)
 
 
-def open_meta() -> MetaStore:
-    dsn = _env("SUPERSTORE_META_DSN", "postgresql://root@localhost:26257/superstore?sslmode=disable")
-    return _retry("metadata store", lambda: MetaStore(dsn))
+# All three CockroachDB nodes, in random order per connection. Any node can
+# serve any query, so this spreads the SQL work (parsing, planning, running
+# the transaction) over the cluster instead of putting all of it on the first
+# node, and a node that is down is skipped.
+DEFAULT_META_DSN = ("postgresql://root@localhost:26257,localhost:26258,localhost:26259/superstore"
+                    "?sslmode=disable&load_balance_hosts=random")
+
+
+def meta_dsn() -> str:
+    return _env("SUPERSTORE_META_DSN", DEFAULT_META_DSN)
+
+
+def open_meta(max_size: int = 32) -> MetaStore:
+    return _retry("metadata store", lambda: MetaStore(meta_dsn(), max_size=max_size))
 
 
 def open_blobs() -> BlobStore:
@@ -124,32 +135,36 @@ def main() -> None:
         ints = lambda v: [int(x) for x in v.split(",")]  # noqa: E731
         writers = ints(args.writers)
         meta.close()
-        meta = MetaStore(_env("SUPERSTORE_META_DSN", "postgresql://root@localhost:26257/superstore?sslmode=disable"),
-                         max_size=max(writers) + 8)
+        meta = open_meta(max_size=max(writers) + 8)
         bench = CommitBench(meta, blobs)
         points = []
         log.info("each table set first gets %.0fs of unmeasured load to settle", args.settle)
         try:
+            sets = []
             for n_tables in ints(args.table_counts):
                 tables = bench.make_tables(n_tables)
                 # New tables start with their range leases wherever CockroachDB put
                 # them; give the cluster time to settle before measuring anything.
                 # Lease placement in particular takes tens of seconds to follow the load.
-                bench.run_point("plain", tables, 4, args.settle, warmup=0)
-                # Modes alternate at each writer count so both see the same cluster state.
-                # Results on a shared laptop-sized cluster are noisy, so each point
-                # runs several times (modes interleaved) and the median is kept.
-                runs: dict[tuple[str, int], list] = {}
-                for _ in range(args.repeat):
+                bench.run_point("plain", tables, max(writers), args.settle, warmup=0)
+                sets.append(tables)
+            # Every repeat walks all table sets, writer counts and modes, so no
+            # configuration is always measured on a younger or older cluster.
+            # Results on a shared laptop-sized cluster are noisy, so each point
+            # runs several times and the median is kept.
+            runs: dict[tuple[int, str, int], list] = {}
+            for _ in range(args.repeat):
+                for tables in sets:
                     for w in writers:
                         for mode in args.modes.split(","):
                             pt = bench.run_point(mode, tables, w, args.seconds, warmup=args.warmup)
                             log.info("%s", pt.row())
-                            runs.setdefault((mode, w), []).append(pt)
-                for rs in runs.values():
-                    points.append(sorted(rs, key=lambda p: p.rate)[len(rs) // 2])
+                            runs.setdefault((len(tables), mode, w), []).append(pt)
+            for rs in runs.values():
+                points.append(sorted(rs, key=lambda p: p.rate)[len(rs) // 2])
         finally:
             bench.cleanup()
+            meta.close()
         print(markdown(points))
         if args.out:
             with open(args.out, "w") as f:
@@ -158,7 +173,8 @@ def main() -> None:
     if args.command == "compactor":
         from .compactor import Compactor, CompactorConfig
 
-        cfg = CompactorConfig(min_small_files=int(_env("SUPERSTORE_MIN_SMALL_FILES", "8")))
+        cfg = CompactorConfig(min_small_files=int(_env("SUPERSTORE_MIN_SMALL_FILES", "8")),
+                              gc_grace_seconds=float(_env("SUPERSTORE_GC_GRACE_SECONDS", "600")))
         Compactor(meta, blobs, cfg).run_forever(interval=float(_env("SUPERSTORE_COMPACT_INTERVAL", "0.05")))
         return
     if args.command == "write-api":

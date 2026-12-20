@@ -23,11 +23,13 @@ services:
     <<: *roach
     hostname: roach2
     command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach2 --cache=.15 --max-sql-memory=.15
+    ports: ["26258:26257"]   # SQL
     volumes: [roach2:/cockroach/cockroach-data]
   roach3:
     <<: *roach
     hostname: roach3
     command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach3 --cache=.15 --max-sql-memory=.15
+    ports: ["26259:26257"]   # SQL
     volumes: [roach3:/cockroach/cockroach-data]
 
   # One-shot: initialize the cluster (a no-op if already done) and create the database.
@@ -60,7 +62,7 @@ services:
     image: superstore-lite:dev
     command: migrate
     environment: &env
-      SUPERSTORE_META_DSN: postgresql://root@roach1:26257/superstore?sslmode=disable
+      SUPERSTORE_META_DSN: postgresql://root@roach1:26257,roach2:26257,roach3:26257/superstore?sslmode=disable&load_balance_hosts=random
       SUPERSTORE_S3_ENDPOINT: http://s3:8333
       SUPERSTORE_ADMIN_KEY: ${SUPERSTORE_ADMIN_KEY:-dev-admin-key}   # change outside local dev
     depends_on:

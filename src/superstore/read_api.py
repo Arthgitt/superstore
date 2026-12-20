@@ -29,7 +29,7 @@ from pydantic import BaseModel
 from .acl import AccessStore, Principal, auth_dependency
 from .blob import BlobStore
 from .lineage import Lineage
-from .meta import DataFile, MetaStore, NoSuchVersion, NotFound, Table
+from .meta import DataFile, MetaStore, NoSuchVersion, NotFound, Table, VersionExpired
 from .schema import valid_ident
 from .sqlrefs import QueryRejected, parse_refs
 from .usage import ReadEvent, UsageLog, readers_report, recent_reads
@@ -159,6 +159,10 @@ class Gateway:
                 version = pins.get(table.name, table.current_version)
                 try:
                     files = self.meta.snapshot(table.id, version)
+                except VersionExpired:
+                    raise HTTPException(
+                        410, f"version {version} of table {table.name!r} is older than the retention period "
+                             f"and its files were deleted (latest is {table.current_version})") from None
                 except NoSuchVersion:
                     raise HTTPException(
                         404, f"table {table.name!r} has no version {version} (latest is {table.current_version})"

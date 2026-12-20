@@ -48,6 +48,7 @@ class CompactorConfig:
     small_file_bytes: int = 8 << 20     # live files under this are "small"
     min_small_files: int = 8            # merge once this many small files exist
     target_file_bytes: int = 128 << 20  # stop merging small files past this
+    gc_grace_seconds: float = 600       # keep unneeded objects this long (see collect_garbage)
 
 
 def _crash_point(name: str) -> None:
@@ -147,6 +148,28 @@ class Compactor:
 
         return sum(self._tables_pool.map(drain, tables))
 
+    def collect_garbage(self) -> int:
+        """Delete objects that nothing will read again: data files replaced by
+        a merge and staging files of compacted batches.
+
+        Nothing is deleted when it stops being needed. A query resolves its
+        snapshot (a list of files) first and downloads the files after, so a
+        query that started just before a merge may still fetch a file the
+        merge replaced. Objects are only deleted once the version that made
+        them unneeded is older than gc_grace_seconds. The object is deleted
+        before its row is marked, so a pass that dies half way is repeated by
+        the next one; deleting a missing object is not an error.
+        Returns the number of objects deleted."""
+        data, staging = self.meta.gc_candidates(self.cfg.gc_grace_seconds)
+        keys = [k for _, k in data] + [k for _, _, k in staging]
+        if not keys:
+            return 0
+        list(self._io_pool.map(self.blobs.delete, keys))
+        _crash_point("gc_after_delete")
+        self.meta.mark_purged(data, staging)
+        log.info("gc: deleted %d replaced data files and %d staging files", len(data), len(staging))
+        return len(keys)
+
     def merge_all(self) -> int:
         return sum(1 for t in self.meta.list_tables() if self.merge_small_files(t.id) is not None)
 
@@ -156,11 +179,12 @@ class Compactor:
         return self.compact_pending() + self.merge_all()
 
     def run_forever(self, interval: float = 0.05, stop: threading.Event | None = None,
-                    merge_interval: float = 1.0) -> None:
-        """Two loops. The freshness loop publishes staged batches and decides
+                    merge_interval: float = 1.0, gc_interval: float = 30.0) -> None:
+        """Three loops. The freshness loop publishes staged batches and decides
         write-to-visible latency, so it polls often and does nothing else.
-        Small-file merging rewrites older data and is not latency sensitive,
-        so it runs in its own thread and never delays new batches."""
+        Small-file merging rewrites older data and garbage collection deletes
+        what nothing reads any more; neither is latency sensitive, so they
+        run in their own threads and never delay new batches."""
         stop = stop or threading.Event()
 
         def loop(name: str, step, idle: float) -> None:
@@ -175,9 +199,13 @@ class Compactor:
         log.info("compactor started (poll %.2fs, merge every %.1fs)", interval, merge_interval)
         merger = threading.Thread(target=loop, args=("merge", self.merge_all, merge_interval),
                                   daemon=True, name="merge")
+        collector = threading.Thread(target=loop, args=("gc", self.collect_garbage, gc_interval),
+                                     daemon=True, name="gc")
         merger.start()
+        collector.start()
         loop("compaction", self.compact_pending, interval)
         merger.join()
+        collector.join()
 
     def run_in_thread(self, interval: float = 0.05) -> tuple[threading.Thread, threading.Event]:
         stop = threading.Event()

@@ -22,10 +22,11 @@ import uvicorn
 from superstore import read_api, write_api
 from superstore.acl import AccessStore
 from superstore.blob import BlobStore, S3Config
+from superstore.cli import DEFAULT_META_DSN
 from superstore.compactor import Compactor, CompactorConfig
 from superstore.meta import MetaStore
 
-META_DSN = os.environ.get("SUPERSTORE_META_DSN", "postgresql://root@localhost:26257/superstore?sslmode=disable")
+META_DSN = os.environ.get("SUPERSTORE_META_DSN", DEFAULT_META_DSN)
 S3_ENDPOINT = os.environ.get("SUPERSTORE_S3_ENDPOINT", "http://localhost:8333")
 ADMIN_KEY = "test-admin-key"
 
