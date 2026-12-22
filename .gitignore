@@ -1,6 +1,8 @@
 bin/
 cache/
 *.parquet
+!docs/data/*.parquet
+node_modules/
 __pycache__/
 *.egg-info/
 .venv/

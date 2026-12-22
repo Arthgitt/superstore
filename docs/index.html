@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Superstore demo</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="A small columnar data warehouse in Python. Race two ways of committing writes, kill the compactor mid-merge, and run SQL on Parquet files in your browser.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23d5191c'/%3E%3Cpath d='M6 9h5v14H6zM14 14h5v9h-5zM22 6h4v17h-4z' fill='%23ffd21c'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Sometype+Mono:wght@400;600&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="band hero">
+  <nav>
+    <a class="logo" href="#top" id="top">Superstore</a>
+    <span><a href="#race">Race</a><a href="#crash">Crash</a><a href="#sql">SQL</a><a href="https://github.com/Arthgitt/superstore">Code</a></span>
+  </nav>
+  <div class="split">
+    <div class="pitch">
+      <h1>I built a small data warehouse, then made its commits 3.2x faster.</h1>
+      <p>Many programs write to it at once, a worker crash never loses a row, and anyone can query it with SQL. It is written in Python on CockroachDB, Parquet and DuckDB.</p>
+      <p class="go"><a class="btn" href="#race">Try the three demos</a><a class="btn plain" href="https://github.com/Arthgitt/superstore">Read the code</a></p>
+    </div>
+    <div class="shelf">
+      <svg id="shelf" viewBox="0 0 600 330" role="img" aria-label="A shop shelf stocked with boxes, one stack for each column of a trades table"></svg>
+      <div class="rail"></div>
+      <div class="tag">
+        <p>Commits per second to one table, 64 writers</p>
+        <div><s>1,940</s><b>6,268</b></div>
+        <p class="fine">p99 wait: was 59.7 ms, now 20.1 ms</p>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main>
+<section class="band" id="race">
+  <div class="head">
+    <h2>One checkout, or everyone through together?</h2>
+    <p>Every write to a table has to pass the same till, so the table keeps one exact order. A plain commit serves one cart at a time. Group commit lets the next trip take everyone who is waiting.</p>
+  </div>
+  <div class="dial">
+    <label for="writers">Writers at once <output id="wOut">64</output></label>
+    <div class="rng"><input id="writers" type="range" min="0" max="3" step="1" value="3" aria-valuetext="64 writers"><div class="ticks" aria-hidden="true"><i>1</i><i>4</i><i>16</i><i>64</i></div></div>
+    <button class="btn plain" id="pause">Pause</button>
+  </div>
+  <p class="verdict" id="verdict" aria-live="polite"></p>
+  <div class="lane" id="lanePlain">
+    <div class="sign"><h3>Plain commit</h3><p><b data-k="rate"></b> commits/s</p><p><b data-k="p99"></b> ms p99 wait</p><p><b data-k="trip"></b> per trip</p></div>
+    <canvas role="img" aria-label="Carts going through a till one at a time"></canvas>
+  </div>
+  <div class="lane" id="laneGroup">
+    <div class="sign"><h3>Group commit</h3><p><b data-k="rate"></b> commits/s</p><p><b data-k="p99"></b> ms p99 wait</p><p><b data-k="trip"></b> per trip</p></div>
+    <canvas role="img" aria-label="Carts going through a till in groups"></canvas>
+  </div>
+  <p class="note">This is a simulation, played 300 times slower than real life. Its speeds are the medians I measured on an 8-core Google Cloud machine at 1, 4, 16 and 64 writers.</p>
+</section>
+
+<section class="band red" id="crash">
+  <div class="head">
+    <h2>Pull the plug in the middle of a job</h2>
+    <p>New writes arrive as small batches. A background worker, the compactor, merges them into one file and puts it on the shelf for readers. Start it, then kill it whenever you like.</p>
+  </div>
+  <div class="floor">
+    <div class="zone" id="dock"><h3>Loading dock</h3><p>Committed batches, safe on disk</p><div class="spot"></div></div>
+    <div class="zone" id="work"><h3>Compactor</h3><p id="stepText">Not running</p><div class="spot"></div><ol id="steps"><li>Download<li>Merge<li>Upload<li>Publish</ol></div>
+    <div class="zone" id="shop"><h3>Shop floor</h3><p>What readers can see</p><div class="spot"></div></div>
+  </div>
+  <div class="panel">
+    <div class="stop"><button id="kill"><span></span></button><strong id="killText">Start</strong></div>
+    <dl>
+      <div><dt>Rows committed</dt><dd id="nCommitted">42</dd></div>
+      <div><dt>Rows readers see</dt><dd id="nVisible">0</dd></div>
+      <div><dt>Rows lost</dt><dd id="nLost">0</dd></div>
+      <div><dt>Crashes survived</dt><dd id="nCrash">0</dd></div>
+    </dl>
+    <p id="why" aria-live="polite"></p>
+  </div>
+  <p class="note">This is a simulation of the real steps. The project's own tests do it for real: they stop the compactor at set points in its work, then kill it at least 10 times at random while 300 batches are written, and check that every batch appears exactly once.</p>
+</section>
+
+<section class="band" id="sql">
+  <div class="head">
+    <h2>Buy only the columns you need</h2>
+    <p>Tables are stored by column, so a query can skip the ones it doesn't use. Run one and check the receipt. This part is real: DuckDB runs in your browser on real Parquet files.</p>
+  </div>
+  <div class="counter">
+    <div class="ask">
+      <div class="presets" id="presets"></div>
+      <label for="query">SQL on the <code>trades</code> table (ts, sym, trade_id, px, qty, side)</label>
+      <textarea id="query" spellcheck="false" autocapitalize="off" autocomplete="off" rows="6"></textarea>
+      <fieldset><legend>Table version</legend><div class="vers" id="vers"></div><p id="verNote"></p></fieldset>
+      <button class="btn" id="run">Run query</button><span id="status" role="status"></span>
+      <div class="scroll"><table id="out"></table></div>
+    </div>
+    <div class="till"><div class="receipt" id="receipt"></div></div>
+  </div>
+  <p class="note">The trades are made up by the project's own data generator, not real prices. The first run downloads the 7.6 MB database engine.</p>
+</section>
+
+<section class="band sun" id="numbers">
+  <div class="head">
+    <h2>100 tills need more staff</h2>
+    <p>One table is one till: every write waits in the same line. With 100 tables there are 100 tills, so writes can go through side by side. But each till needs staff, and here the staff is the processor. Mine was already busy, so 100 tables came out slower.</p>
+  </div>
+  <div class="facts">
+    <div>
+      <h3>What I measured, in commits per second</h3>
+      <div class="bars" id="bars"></div>
+    </div>
+    <div class="find">
+      <p><b>7.35 of 8</b> processor cores were busy just running the database with 100 tables. There was almost nothing left to go faster with.</p>
+      <p><b>4x</b> more processor time for each commit than with one table. The database's counters point to extra cleanup for each separate transaction, but I haven't proven that part.</p>
+    </div>
+  </div>
+  <div class="cores">
+    <h3>With more cores, 100 tables could win</h3>
+    <p>More cores can't remove the line at a single till. They can staff more tills, because writes to different tables don't wait for each other.</p>
+    <div id="cores"></div>
+    <p class="fine">These are cores for the database alone. Only the first row is measured. The other two are estimates that assume each commit keeps costing the same 5.4 ms of processor time. I haven't tested a bigger machine.</p>
+  </div>
+  <p class="note">64 writers on a Google Cloud c2d-standard-8 running all three CockroachDB nodes and the benchmark. The thick bars are the current code and the thin bars are the code before the last round of work. Each figure is the median of three rounds. The rounds vary: the 6,268 result came from 4,071, 6,268 and 8,209. This measures the commit step alone, not the file upload before it.</p>
+</section>
+
+<section class="band" id="how">
+  <h2>What's in the building</h2>
+  <div class="parts">
+    <div><h3>Write API</h3><p>Checks each batch against the table's schema, uploads it as Parquet, then commits it with the next sequence number. Retries never store a batch twice.</p><em>FastAPI, PyArrow</em></div>
+    <div><h3>Metadata</h3><p>Tables, versions, files, permissions and the read log. Every commit is copied across three nodes.</p><em>CockroachDB</em></div>
+    <div><h3>Compactor</h3><p>Merges small batches into bigger files and publishes each result as a new version of the table.</p><em>Python, S3 storage</em></div>
+    <div><h3>Read gateway</h3><p>The only way in for readers. It checks permission for each table and logs which columns every query used.</p><em>DuckDB</em></div>
+  </div>
+</section>
+</main>
+
+<footer class="band">
+  <p class="logo">Superstore</p>
+  <p>Built by Arth Patel. Inspired by Jane Street's Superstore as described on the Signals and Threads podcast.</p>
+  <p class="links"><a href="https://github.com/Arthgitt/superstore">Code on GitHub</a><a href="https://www.linkedin.com/in/arth-patel-340103263">LinkedIn</a></p>
+</footer>
+
+<script src="recorded.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
