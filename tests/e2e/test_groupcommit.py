@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import threading
+import uuid
 
 import pytest
 
 from superstore.groupcommit import GroupCommitter
 from superstore.meta import DataFile
+
+
+def new_file() -> DataFile:
+    """Every append brings its own file, like the write API's do."""
+    return DataFile(f"tables/none-{uuid.uuid4().hex}.parquet", 1, 1)
 
 
 def staged(stack, table_id):
@@ -33,12 +39,11 @@ def tid(stack):
 
 
 def test_stage_many_assigns_contiguous_seqs_and_respects_keys(stack, tid):
-    f = DataFile("tables/none.parquet", 1, 1)
-    first = stack.meta.stage_append_many(tid, [("a", f), ("b", f), (None, f)])
+    first = stack.meta.stage_append_many(tid, [("a", new_file()), ("b", new_file()), (None, new_file())])
     assert [(r.seq, r.duplicate) for r in first] == [(1, False), (2, False), (3, False)]
 
     # "a" was staged before; "c" appears twice in the same group; None never dedupes.
-    second = stack.meta.stage_append_many(tid, [("c", f), ("a", f), ("c", f), (None, f), ("d", f)])
+    second = stack.meta.stage_append_many(tid, [(k, new_file()) for k in ("c", "a", "c", None, "d")])
     assert [(r.seq, r.duplicate) for r in second] == [(4, False), (1, True), (4, True), (5, False), (6, False)]
     assert [s for s, _ in staged(stack, tid)] == [1, 2, 3, 4, 5, 6]
     assert stack.meta.get_table_by_id(tid).last_seq == 6
@@ -46,14 +51,13 @@ def test_stage_many_assigns_contiguous_seqs_and_respects_keys(stack, tid):
 
 def test_group_committer_batches_and_keeps_order(stack, tid):
     gc = GroupCommitter(stack.meta)
-    f = DataFile("tables/none.parquet", 1, 1)
     results: dict[str, int] = {}
     lock = threading.Lock()
 
     def writer(i: int) -> None:
         for j in range(10):
             key = f"w{i}-{j}"
-            r = gc.stage(tid, key, f)
+            r = gc.stage(tid, key, new_file())
             with lock:
                 results[key] = r.seq
 
@@ -70,3 +74,17 @@ def test_group_committer_batches_and_keeps_order(stack, tid):
         seqs = [results[f"w{i}-{j}"] for j in range(10)]
         assert seqs == sorted(seqs)
     assert {k for _, k in staged(stack, tid)} == set(results)
+
+
+def test_a_repeat_of_a_commit_whose_answer_was_lost_is_not_a_duplicate(stack, tid):
+    """After a lost connection the same call runs again. It must find the batch
+    it already stored, and tell the client that it stored it."""
+    f, g = new_file(), new_file()
+    assert stack.meta.stage_append(tid, "a", f).seq == 1
+    again = stack.meta.stage_append(tid, "a", f)
+    assert (again.seq, again.duplicate) == (1, False)
+    many = stack.meta.stage_append_many(tid, [("a", f), ("b", g)])
+    assert [(r.seq, r.duplicate) for r in many] == [(1, False), (2, False)]
+    many = stack.meta.stage_append_many(tid, [("a", new_file()), ("b", g)])
+    assert [(r.seq, r.duplicate) for r in many] == [(1, True), (2, False)]
+    assert len(staged(stack, tid)) == 2

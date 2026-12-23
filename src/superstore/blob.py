@@ -29,7 +29,9 @@ class BlobStore:
             aws_access_key_id=cfg.access_key,
             aws_secret_access_key=cfg.secret_key,
             region_name="us-east-1",
-            config=BotoConfig(s3={"addressing_style": "path"}, retries={"max_attempts": 5}),
+            # The default timeouts are a minute each, times the retries.
+            config=BotoConfig(s3={"addressing_style": "path"}, retries={"max_attempts": 5},
+                              connect_timeout=3, read_timeout=30, max_pool_connections=50),
         )
 
     def ensure_bucket(self) -> None:
@@ -42,6 +44,9 @@ class BlobStore:
         """Keys are never reused, so a file never changes once written."""
         self.s3.put_object(Bucket=self.bucket, Key=key, Body=data,
                            ContentType="application/vnd.apache.parquet")
+
+    def get(self, key: str) -> bytes:
+        return self.s3.get_object(Bucket=self.bucket, Key=key)["Body"].read()
 
     def download(self, key: str, path: str) -> None:
         """Download to a temp file, then rename, so a concurrent reader never

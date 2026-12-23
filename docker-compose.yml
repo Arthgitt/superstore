@@ -6,6 +6,7 @@ name: superstore-lite
 
 x-roach: &roach
   image: cockroachdb/cockroach:v25.2.2
+  restart: unless-stopped
   healthcheck:
     test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
     interval: 3s
@@ -52,6 +53,7 @@ services:
   s3:
     image: chrislusf/seaweedfs:latest
     command: server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -volume.max=50 -master.volumeSizeLimitMB=1024
+    restart: unless-stopped
     ports: ["8333:8333"]
     volumes:
       - s3data:/data
@@ -73,6 +75,7 @@ services:
     image: superstore-lite:dev
     command: write-api
     environment: *env
+    restart: unless-stopped
     ports: ["7001:7001"]
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -93,8 +96,21 @@ services:
     environment:
       <<: *env
       SUPERSTORE_CACHE_DIR: /var/lib/superstore/cache
+    restart: unless-stopped
     ports: ["7002:7002"]
     volumes: [cache:/var/lib/superstore/cache]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      s3: { condition: service_started }
+
+  # Not part of `up`. See `make backup` and `make restore`. ./backups is on the
+  # same machine as the data: copy it elsewhere, or back up to s3://bucket/prefix.
+  backup:
+    image: superstore-lite:dev
+    profiles: [tools]
+    command: backup --to /backups
+    environment: *env
+    volumes: [./backups:/backups]
     depends_on:
       migrate: { condition: service_completed_successfully }
       s3: { condition: service_started }

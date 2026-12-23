@@ -28,6 +28,7 @@ from pydantic import BaseModel
 
 from .acl import AccessStore, Principal, auth_dependency
 from .blob import BlobStore
+from .errors import answer_503_when_unavailable
 from .lineage import Lineage
 from .meta import DataFile, MetaStore, NoSuchVersion, NotFound, Table, VersionExpired
 from .schema import valid_ident
@@ -220,6 +221,7 @@ def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str) -> FastAPI:
         usage.close()  # write out buffered usage events on shutdown
 
     app = FastAPI(title="Superstore-lite read gateway", lifespan=lifespan)
+    answer_503_when_unavailable(app)
     app.state.gateway = gw
     app.state.usage = usage
 

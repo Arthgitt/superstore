@@ -14,6 +14,7 @@ from . import parquet_writer
 from .acl import PRIVILEGES, AccessStore, Principal, auth_dependency
 from .blob import BlobStore
 from .compactor import wait_visible
+from .errors import answer_503_when_unavailable
 from .groupcommit import GroupCommitter
 from .meta import AlreadyExists, DataFile, MetaStore, NotFound, Table
 from .schema import Column, Schema, SchemaError, valid_ident
@@ -55,6 +56,7 @@ def create_app(meta: MetaStore, blobs: BlobStore, group_commit: bool = True) -> 
     app = FastAPI(title="Superstore-lite write API")
     committer = GroupCommitter(meta) if group_commit else None
     app.state.committer = committer
+    answer_503_when_unavailable(app)
     access = AccessStore(meta)
     current = auth_dependency(access)
 
@@ -143,10 +145,11 @@ def create_app(meta: MetaStore, blobs: BlobStore, group_commit: bool = True) -> 
             raise HTTPException(403, "only admins can create principals")
         if not valid_ident(req.name):
             raise HTTPException(400, f"invalid principal name {req.name!r}")
-        if access.principal_exists(req.name):
-            raise HTTPException(409, f"principal {req.name!r} already exists")
-        return {"name": req.name, "is_admin": req.is_admin,
-                "api_key": access.create_principal(req.name, req.is_admin)}
+        try:
+            key = access.create_principal(req.name, req.is_admin)
+        except AlreadyExists as e:
+            raise HTTPException(409, str(e)) from None
+        return {"name": req.name, "is_admin": req.is_admin, "api_key": key}
 
     @app.get("/v1/tables/{name}/grants")
     def list_grants(name: str, who: Principal = Depends(current)) -> dict:

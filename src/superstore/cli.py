@@ -7,6 +7,15 @@
     superstore ingest      stream synthetic trades and quotes, report latency
     superstore bench-commits  measure metadata commit throughput (plain vs group commit)
 
+    superstore backup --to PLACE          copy everything to PLACE while the warehouse keeps running
+    superstore list-backups --from PLACE  show the backups in PLACE
+    superstore verify-backup --from PLACE read a backup back and check every checksum
+    superstore restore --from PLACE       load a backup into an empty warehouse
+
+PLACE is a directory or s3://bucket/prefix. For a bucket with another provider
+than the warehouse's own, set SUPERSTORE_BACKUP_S3_ENDPOINT, _ACCESS_KEY and
+_SECRET_KEY.
+
 Configuration comes from SUPERSTORE_* environment variables.
 """
 
@@ -69,10 +78,63 @@ def open_blobs() -> BlobStore:
     return store
 
 
+def backup_target(place: str):
+    from .backup import DirTarget, S3Target
+
+    if not place.startswith("s3://"):
+        return DirTarget(place)
+    bucket, _, prefix = place.removeprefix("s3://").partition("/")
+    main = S3Config(endpoint=_env("SUPERSTORE_S3_ENDPOINT", S3Config.endpoint),
+                    access_key=_env("SUPERSTORE_S3_ACCESS_KEY", S3Config.access_key),
+                    secret_key=_env("SUPERSTORE_S3_SECRET_KEY", S3Config.secret_key))
+    cfg = S3Config(endpoint=_env("SUPERSTORE_BACKUP_S3_ENDPOINT", main.endpoint),
+                   access_key=_env("SUPERSTORE_BACKUP_S3_ACCESS_KEY", main.access_key),
+                   secret_key=_env("SUPERSTORE_BACKUP_S3_SECRET_KEY", main.secret_key), bucket=bucket)
+    if cfg.endpoint == main.endpoint:
+        log.warning("the backup goes to the same object store as the data; losing that store loses both")
+        if bucket == _env("SUPERSTORE_S3_BUCKET", "superstore"):
+            raise SystemExit("the backup needs a bucket of its own")
+    return S3Target(BlobStore(cfg), prefix)
+
+
+def run_backup_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    import json
+
+    from . import backup
+
+    place = args.to if args.command == "backup" else getattr(args, "from")
+    if not place:
+        parser.error(f"{args.command} needs {'--to' if args.command == 'backup' else '--from'}")
+    target = backup_target(place)
+    try:
+        if args.command == "list-backups":
+            out = backup.list_backups(target)
+        elif args.command == "verify-backup":
+            out = backup.verify_backup(target, args.id)
+        elif args.command == "restore":
+            out = backup.restore_backup(open_meta(), open_blobs(), target, args.id)
+        else:
+            if isinstance(target, backup.S3Target):
+                target.blobs.ensure_bucket()
+            meta, blobs = open_meta(), open_blobs()
+            while args.every:
+                started = time.monotonic()
+                try:
+                    print(json.dumps(backup.create_backup(meta, blobs, target, args.keep)), flush=True)
+                except Exception:  # noqa: BLE001 - the next one may work
+                    log.exception("backup failed")
+                time.sleep(max(0, args.every * 3600 - (time.monotonic() - started)))
+            out = backup.create_backup(meta, blobs, target, args.keep)
+    except backup.BackupError as e:
+        raise SystemExit(f"error: {e}") from None
+    print(json.dumps(out, indent=2))
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     p = argparse.ArgumentParser(prog="superstore")
-    p.add_argument("command", choices=["migrate", "write-api", "read-api", "compactor", "ingest", "bench-commits"])
+    p.add_argument("command", choices=["migrate", "write-api", "read-api", "compactor", "ingest", "bench-commits",
+                                       "backup", "list-backups", "verify-backup", "restore"])
     p.add_argument("--host", default=_env("SUPERSTORE_HOST", "0.0.0.0"))
     p.add_argument("--port", type=int)
     g = p.add_argument_group("ingest")
@@ -96,7 +158,17 @@ def main() -> None:
     b.add_argument("--repeat", type=int, default=3, help="runs per point; the median run is reported")
     b.add_argument("--settle", type=float, default=60, help="unmeasured seconds of load on new tables")
     b.add_argument("--out", help="also write the results as JSON to this file")
+    k = p.add_argument_group("backup, list-backups, verify-backup, restore")
+    k.add_argument("--to", help="where to put the backup: a directory or s3://bucket/prefix")
+    k.add_argument("--from", help="where the backups are")
+    k.add_argument("--id", help="which backup; default the newest")
+    k.add_argument("--keep", type=int, help="after a backup, delete all but this many of the newest")
+    k.add_argument("--every", type=float, metavar="HOURS", help="keep running, with a backup this often")
     args = p.parse_args()
+
+    if args.command in ("backup", "list-backups", "verify-backup", "restore"):
+        run_backup_command(args, p)
+        return
 
     if args.command == "ingest":
         import json

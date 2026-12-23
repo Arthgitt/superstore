@@ -68,8 +68,7 @@ class Compactor:
         self._tables_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compactor-table")
 
     def _read_parquet(self, key: str) -> pa.Table:
-        obj = self.blobs.s3.get_object(Bucket=self.blobs.bucket, Key=key)
-        return pq.read_table(io.BytesIO(obj["Body"].read()))
+        return pq.read_table(io.BytesIO(self.blobs.get(key)))
 
     def _new_key(self, table_id: int) -> str:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")

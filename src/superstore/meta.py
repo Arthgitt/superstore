@@ -15,8 +15,7 @@ Two kinds of commit happen here:
 from __future__ import annotations
 
 import json
-import random
-import time
+import secrets
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, TypeVar
@@ -24,8 +23,8 @@ from typing import Any, Callable, TypeVar
 import psycopg
 from psycopg import errors as pgerr
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
 
+from .db import Database
 from .schema import Schema
 
 T = TypeVar("T")
@@ -166,43 +165,40 @@ _TABLE_COLS = "id, name, schema, current_version, created_at, last_seq, visible_
 
 class MetaStore:
     def __init__(self, dsn: str, min_size: int = 2, max_size: int = 32):
-        self.pool = ConnectionPool(dsn, min_size=min_size, max_size=max_size,
-                                   kwargs={"autocommit": False}, open=True)
-        self.pool.wait(timeout=60)
+        self.db = Database(dsn, min_size, max_size)
+
+    @property
+    def pool(self):
+        return self.db.pool
 
     def close(self) -> None:
-        self.pool.close()
+        self.db.close()
 
-    def run_tx(self, fn: Callable[[psycopg.Cursor], T], max_retries: int = 20) -> T:
-        """Run fn in a transaction, retrying CockroachDB's serialization
-        failures (SQLSTATE 40001) with jittered exponential backoff. These are
-        expected under contention: Cockroach aborts one of two conflicting
-        transactions and asks the client to try again."""
-        for attempt in range(max_retries):
-            with self.pool.connection() as conn:
-                try:
-                    with conn.transaction():
-                        with conn.cursor(row_factory=dict_row) as cur:
-                            return fn(cur)
-                except pgerr.SerializationFailure:
-                    if attempt == max_retries - 1:
-                        raise
-            time.sleep(min(0.5, 0.002 * 2**attempt) * random.random())
-        raise RuntimeError("unreachable")
+    def run_tx(self, fn: Callable[[psycopg.Cursor], T], op_timeout: float | None = None) -> T:
+        """Run fn in a transaction, and again if CockroachDB aborts it
+        (SQLSTATE 40001, expected when transactions conflict) or the
+        connection is lost. After a lost connection the first try may have
+        committed, so fn must notice work that is already done."""
+        def once(conn: psycopg.Connection) -> T:
+            with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+                return fn(cur)
 
-    def _read(self, sql: str, params: tuple = (), one: bool = False) -> Any:
-        with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        return self.db.call(once, op_timeout=op_timeout)
+
+    def _read(self, sql: str, params: tuple = (), one: bool = False, op_timeout: float | None = None) -> Any:
+        def tx(cur: psycopg.Cursor) -> Any:
             cur.execute(sql, params)
-            rows = cur.fetchone() if one else cur.fetchall()
-            conn.rollback()
-        return rows
+            return cur.fetchone() if one else cur.fetchall()
+
+        return self.run_tx(tx, op_timeout=op_timeout)
 
     def migrate(self) -> None:
         from .acl import ACL_DDL
+        from .backup import BACKUP_DDL
         from .usage import USAGE_DDL
 
         with self.pool.connection() as conn:
-            for stmt in (DDL + ACL_DDL + USAGE_DDL).split(";"):
+            for stmt in (DDL + ACL_DDL + USAGE_DDL + BACKUP_DDL).split(";"):
                 if stmt.strip():
                     conn.execute(stmt)
             conn.commit()
@@ -212,9 +208,13 @@ class MetaStore:
     def create_table(self, name: str, schema: Schema, owner: str | None = None) -> Table:
         """Create a table. The owner gets read and write grants in the same
         transaction, so a new table is never left without anyone who can use it."""
+        # The id is fixed up front, so a try that runs into the name can tell
+        # whether an earlier try, whose answer got lost, created the table.
+        table_id = self._read("SELECT unique_rowid() AS id", one=True)["id"]
+
         def tx(cur: psycopg.Cursor) -> dict:
-            cur.execute("INSERT INTO tables (name, schema, owner) VALUES (%s, %s, %s) RETURNING id, created_at",
-                        (name, json.dumps(schema.to_dict()), owner))
+            cur.execute("INSERT INTO tables (id, name, schema, owner) VALUES (%s, %s, %s, %s) RETURNING id, created_at",
+                        (table_id, name, json.dumps(schema.to_dict()), owner))
             row = cur.fetchone()
             cur.execute("INSERT INTO table_versions (table_id, version, kind) VALUES (%s, 0, 'create')",
                         (row["id"],))
@@ -227,6 +227,9 @@ class MetaStore:
         try:
             row = self.run_tx(tx)
         except pgerr.UniqueViolation:
+            t = self.get_table(name)
+            if t.id == table_id:
+                return t
             raise AlreadyExists(f"table {name!r} already exists") from None
         return Table(row["id"], name, schema, 0, row["created_at"], owner=owner)
 
@@ -261,25 +264,29 @@ class MetaStore:
                          (table_id, key), one=True)
         return row["seq"] if row else None
 
-    def _statement(self, sql: str, params: dict, max_retries: int = 20) -> list[tuple]:
+    def _statement(self, sql: str, params: dict) -> list[tuple]:
         """Run one statement as its own (implicit) transaction.
 
         A single statement is one round trip, where BEGIN, statements and
         COMMIT are one each, and CockroachDB can retry it on the server when
         it hits a conflict before any result has been sent. Conflicts it
-        cannot retry come back as 40001 and are retried here."""
-        for attempt in range(max_retries):
-            with self.pool.connection() as conn:
-                conn.autocommit = True
-                try:
-                    return conn.execute(sql, params).fetchall()
-                except pgerr.SerializationFailure:
-                    if attempt == max_retries - 1:
-                        raise
-                finally:
+        cannot retry, and lost connections, are retried here."""
+        def once(conn: psycopg.Connection) -> list[tuple]:
+            conn.autocommit = True
+            try:
+                return conn.execute(sql, params).fetchall()
+            finally:
+                if not conn.closed:
                     conn.autocommit = False
-            time.sleep(min(0.5, 0.002 * 2**attempt) * random.random())
-        raise RuntimeError("unreachable")
+
+        return self.db.call(once)
+
+    # A commit whose answer got lost is repeated, and the idempotency key is
+    # what keeps the repeat from staging the batch again. So every batch gets
+    # one, also when the client sent none.
+    @staticmethod
+    def _own_key(key: str | None) -> str:
+        return key if key is not None else "auto-" + secrets.token_hex(16)
 
     # The whole append is one statement: look up the idempotency key, bump the
     # table's last_seq unless the key was seen, and insert the batch with the
@@ -290,7 +297,7 @@ class MetaStore:
     # seq N is committed every seq below N is committed too. The compactor
     # relies on this to publish batches strictly in order.
     _STAGE_ONE = """
-        WITH dup AS (SELECT seq FROM staged_batches
+        WITH dup AS (SELECT seq, file_key FROM staged_batches
                      WHERE table_id = %(t)s AND idempotency_key = %(k)s),
              bump AS (UPDATE tables SET last_seq = last_seq + 1
                       WHERE id = %(t)s AND NOT EXISTS (SELECT 1 FROM dup)
@@ -299,11 +306,14 @@ class MetaStore:
                          (table_id, seq, file_key, row_count, size_bytes, idempotency_key)
                      SELECT %(t)s, last_seq, %(f)s, %(r)s, %(b)s, %(k)s FROM bump
                      RETURNING seq)
-        SELECT seq, false FROM ins UNION ALL SELECT seq, true FROM dup"""
+        SELECT seq, false FROM ins UNION ALL SELECT seq, file_key != %(f)s FROM dup"""
 
     def stage_append(self, table_id: int, key: str | None, f: DataFile) -> StageResult:
-        """Durably commit a batch and give it the table's next sequence number."""
-        params = {"t": table_id, "k": key, "f": f.key, "r": f.row_count, "b": f.size_bytes}
+        """Durably commit a batch and give it the table's next sequence number.
+
+        A key found with this very file is not a duplicate from a client but
+        this call's own first try, whose answer got lost."""
+        params = {"t": table_id, "k": self._own_key(key), "f": f.key, "r": f.row_count, "b": f.size_bytes}
         for _ in range(3):
             try:
                 rows = self._statement(self._STAGE_ONE, params)
@@ -320,9 +330,9 @@ class MetaStore:
     _STAGE_MANY = """
         WITH items AS (SELECT * FROM unnest(%(ord)s::INT8[], %(k)s::STRING[], %(f)s::STRING[],
                                             %(r)s::INT8[], %(b)s::INT8[]) AS u (ord, k, f, r, b)),
-             dup AS (SELECT idempotency_key AS k, seq FROM staged_batches
+             dup AS (SELECT idempotency_key AS k, seq, file_key AS f FROM staged_batches
                      WHERE table_id = %(t)s AND idempotency_key = ANY(%(k)s::STRING[])),
-             fresh AS (SELECT * FROM items WHERE k IS NULL OR k NOT IN (SELECT k FROM dup)),
+             fresh AS (SELECT * FROM items WHERE k NOT IN (SELECT k FROM dup)),
              n AS (SELECT count(*) AS c FROM fresh),
              bump AS (UPDATE tables SET last_seq = last_seq + (SELECT c FROM n)
                       WHERE id = %(t)s AND (SELECT c FROM n) > 0
@@ -332,8 +342,8 @@ class MetaStore:
                      SELECT %(t)s, bump.last_seq - n.c + row_number() OVER (ORDER BY fresh.ord),
                             fresh.f, fresh.r, fresh.b, fresh.k
                      FROM fresh, bump, n
-                     RETURNING seq)
-        SELECT NULL::STRING, seq FROM ins UNION ALL SELECT k, seq FROM dup"""
+                     RETURNING idempotency_key, seq, file_key)
+        SELECT * FROM ins UNION ALL SELECT k, seq, f FROM dup"""
 
     def stage_append_many(self, table_id: int, items: list[tuple[str | None, DataFile]]) -> list[StageResult]:
         """Stage several batches for one table in a single transaction.
@@ -344,14 +354,9 @@ class MetaStore:
         Idempotency still holds per item: keys already staged (or repeated
         within the list) get their existing seq back and stage nothing.
         """
+        items = [(self._own_key(k), f) for k, f in items]
         # A key repeated within the list is staged once, at its first position.
-        unique: list[tuple[str | None, DataFile]] = []
-        seen: set[str] = set()
-        for k, f in items:
-            if k is None or k not in seen:
-                unique.append((k, f))
-                if k is not None:
-                    seen.add(k)
+        unique = list({k: (k, f) for k, f in reversed(items)}.values())[::-1]
         params = {"t": table_id, "ord": list(range(len(unique))), "k": [k for k, _ in unique],
                   "f": [f.key for _, f in unique], "r": [f.row_count for _, f in unique],
                   "b": [f.size_bytes for _, f in unique]}
@@ -364,23 +369,12 @@ class MetaStore:
         else:
             raise RuntimeError("idempotency keys kept conflicting")
 
-        known = {k: seq for k, seq in rows if k is not None}
-        new_seqs = iter(sorted(seq for k, seq in rows if k is None))
-        first_seq: dict[str, int] = {}
-        out = []
-        for k, _ in items:
-            if k is not None and k in known:
-                out.append(StageResult(known[k], duplicate=True))
-            elif k is not None and k in first_seq:
-                out.append(StageResult(first_seq[k], duplicate=True))   # repeated within this group
-            else:
-                seq = next(new_seqs, None)
-                if seq is None:
-                    raise NotFound(f"table id {table_id} not found")
-                if k is not None:
-                    first_seq[k] = seq
-                out.append(StageResult(seq))
-        return out
+        if not rows:
+            raise NotFound(f"table id {table_id} not found")
+        # As in stage_append, a key is a duplicate unless it is stored with
+        # the file this call brought.
+        stored = {k: (seq, file_key) for k, seq, file_key in rows}
+        return [StageResult(stored[k][0], duplicate=stored[k][1] != f.key) for k, f in items]
 
     # ---- compactor --------------------------------------------------------
 
@@ -417,10 +411,20 @@ class MetaStore:
         seqs = [b.seq for b in batches]
         keys = [f.key for f in replaces]
 
+        tries = 0
+
         def tx(cur: psycopg.Cursor) -> int:
+            nonlocal tries
+            tries += 1
             cur.execute("SELECT current_version, visible_seq FROM tables WHERE id = %s FOR UPDATE",
                         (table_id,))
             t = cur.fetchone()
+            if tries > 1:  # an earlier try may have committed before its connection broke
+                cur.execute("SELECT added_version FROM data_files WHERE table_id = %s AND file_key = %s",
+                            (table_id, new_file.key))
+                done = cur.fetchone()
+                if done:
+                    return done["added_version"]
             if seqs:
                 if seqs[0] != t["visible_seq"] + 1 or seqs != list(range(seqs[0], seqs[0] + len(seqs))):
                     raise PublishConflict(f"batches {seqs[0]}..{seqs[-1]} do not follow visible_seq {t['visible_seq']}")
@@ -456,7 +460,7 @@ class MetaStore:
                 cur.execute("UPDATE tables SET current_version = %s WHERE id = %s", (version, table_id))
             return version
 
-        return self.run_tx(tx)
+        return self.run_tx(tx, op_timeout=15)
 
     # ---- read path --------------------------------------------------------
 
@@ -464,23 +468,20 @@ class MetaStore:
         """The files that make up a table at a version. Files are immutable and
         versions append-only, so a committed snapshot never changes: readers
         that pin a version get repeatable reads."""
-        with self.pool.connection() as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM table_versions WHERE table_id = %s AND version = %s",
-                (table_id, version)).fetchone()
-            if not exists:
-                conn.rollback()
+        def tx(cur: psycopg.Cursor) -> list[dict]:
+            cur.execute("SELECT 1 FROM table_versions WHERE table_id = %s AND version = %s", (table_id, version))
+            if not cur.fetchone():
                 raise NoSuchVersion(version)
-            rows = conn.execute(
-                """SELECT file_key, row_count, size_bytes, purged_at IS NOT NULL FROM data_files
-                   WHERE table_id = %s AND added_version <= %s
-                     AND (removed_version IS NULL OR removed_version > %s)
-                   ORDER BY added_version, file_key""",
-                (table_id, version, version)).fetchall()
-            conn.rollback()
-        if any(r[3] for r in rows):
+            cur.execute("""SELECT file_key, row_count, size_bytes, purged_at IS NOT NULL AS purged FROM data_files
+                           WHERE table_id = %s AND added_version <= %s
+                             AND (removed_version IS NULL OR removed_version > %s)
+                           ORDER BY added_version, file_key""", (table_id, version, version))
+            return cur.fetchall()
+
+        rows = self.run_tx(tx)
+        if any(r["purged"] for r in rows):
             raise VersionExpired(version)
-        return [DataFile(*r[:3]) for r in rows]
+        return [DataFile(r["file_key"], r["row_count"], r["size_bytes"]) for r in rows]
 
     # ---- garbage collection -----------------------------------------------
 
@@ -497,7 +498,12 @@ class MetaStore:
         version still has grace_seconds to fetch its files. Older versions
         that need a deleted file stop being readable (VersionExpired), so the
         grace period is also how far back time travel reaches after a merge.
+
+        While a backup runs there are no candidates: it may still have to
+        copy files that were replaced after it started.
         """
+        if self._read("SELECT 1 FROM backup_lease WHERE expires_at > now()", one=True):
+            return [], []
         data = self._read("""SELECT d.table_id, d.file_key FROM data_files AS d
                              JOIN table_versions AS v ON v.table_id = d.table_id AND v.version = d.removed_version
                              WHERE d.removed_version IS NOT NULL AND d.purged_at IS NULL
@@ -522,7 +528,7 @@ class MetaStore:
                 cur.execute("UPDATE staged_batches SET staging_purged_at = now() WHERE table_id = %s AND seq = %s",
                             (table_id, seq))
 
-        self.run_tx(tx)
+        self.run_tx(tx, op_timeout=60)
 
     def versions(self, table_id: int, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._read("""SELECT version, kind, row_count, committed_at FROM table_versions

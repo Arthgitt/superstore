@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 from fastapi import Header, HTTPException
 
-from .meta import MetaStore, Table
+from .meta import AlreadyExists, MetaStore, Table
 
 PRIVILEGES = ("read", "write")
 
@@ -68,18 +68,21 @@ class AccessStore:
 
     def ensure_admin(self, name: str, key: str) -> None:
         """Create or update the bootstrap admin (used by `superstore migrate`)."""
-        with self.meta.pool.connection() as conn:
-            conn.execute("UPSERT INTO principals (name, key_hash, is_admin) VALUES (%s, %s, true)",
-                         (name, hash_key(key)))
-            conn.commit()
+        self.meta.run_tx(lambda cur: cur.execute(
+            "UPSERT INTO principals (name, key_hash, is_admin) VALUES (%s, %s, true)", (name, hash_key(key))))
 
     def create_principal(self, name: str, is_admin: bool = False) -> str:
         """Create a principal and return its API key. The key is shown once."""
         key = new_key()
-        with self.meta.pool.connection() as conn:
-            conn.execute("INSERT INTO principals (name, key_hash, is_admin) VALUES (%s, %s, %s)",
-                         (name, hash_key(key), is_admin))
-            conn.commit()
+
+        def tx(cur) -> str | None:
+            cur.execute("INSERT INTO principals (name, key_hash, is_admin) VALUES (%s, %s, %s) "
+                        "ON CONFLICT (name) DO NOTHING", (name, hash_key(key), is_admin))
+            cur.execute("SELECT key_hash FROM principals WHERE name = %s", (name,))
+            return cur.fetchone()["key_hash"]
+
+        if self.meta.run_tx(tx) != hash_key(key):
+            raise AlreadyExists(f"principal {name!r} already exists")
         return key
 
     def principal_exists(self, name: str) -> bool:
@@ -131,17 +134,14 @@ class AccessStore:
             raise HTTPException(403, f"only the owner of {table.name!r} or an admin can do this")
 
     def grant(self, table: Table, principal: str, privilege: str, by: str) -> None:
-        with self.meta.pool.connection() as conn:
-            conn.execute("UPSERT INTO grants (table_id, principal, privilege, granted_by) VALUES (%s, %s, %s, %s)",
-                         (table.id, principal, privilege, by))
-            conn.commit()
+        self.meta.run_tx(lambda cur: cur.execute(
+            "UPSERT INTO grants (table_id, principal, privilege, granted_by) VALUES (%s, %s, %s, %s)",
+            (table.id, principal, privilege, by)))
 
     def revoke(self, table: Table, principal: str, privilege: str) -> bool:
-        with self.meta.pool.connection() as conn:
-            n = conn.execute("DELETE FROM grants WHERE table_id = %s AND principal = %s AND privilege = %s",
-                             (table.id, principal, privilege)).rowcount
-            conn.commit()
-        return n > 0
+        return self.meta.run_tx(lambda cur: cur.execute(
+            "DELETE FROM grants WHERE table_id = %s AND principal = %s AND privilege = %s",
+            (table.id, principal, privilege)).rowcount) > 0
 
     def list_grants(self, table: Table) -> list[dict]:
         rows = self.meta._read("""SELECT principal, privilege, granted_by, granted_at FROM grants

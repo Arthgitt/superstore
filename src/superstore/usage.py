@@ -54,6 +54,7 @@ class ReadEvent:
     rows_returned: int | None
     elapsed_ms: float | None
     sql: str
+    id: uuid.UUID = field(default_factory=uuid.uuid4)
     at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -115,15 +116,13 @@ class UsageLog:
                 self._done(len(batch))
 
     def _write(self, batch: list[ReadEvent]) -> None:
-        with self.meta.pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.executemany(
-                    """INSERT INTO read_log (table_id, at, query_id, principal, table_name, version, columns,
-                                             allowed, rows_returned, elapsed_ms, sql)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                    [(e.table_id, e.at, e.query_id, e.principal, e.table_name, e.version, e.columns,
-                      e.allowed, e.rows_returned, e.elapsed_ms, e.sql[:4000]) for e in batch])
-            conn.commit()
+        # The ids make a repeat after a lost connection harmless.
+        self.meta.run_tx(lambda cur: cur.executemany(
+            """INSERT INTO read_log (id, table_id, at, query_id, principal, table_name, version, columns,
+                                     allowed, rows_returned, elapsed_ms, sql)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+            [(e.id, e.table_id, e.at, e.query_id, e.principal, e.table_name, e.version, e.columns,
+              e.allowed, e.rows_returned, e.elapsed_ms, e.sql[:4000]) for e in batch]), op_timeout=30)
 
 
 def readers_report(meta: MetaStore, table: Table, days: int = 30) -> dict:
@@ -136,13 +135,13 @@ def readers_report(meta: MetaStore, table: Table, days: int = 30) -> dict:
            FROM read_log
            WHERE table_id = %s AND at > now() - %s::INTERVAL
            GROUP BY principal ORDER BY queries DESC, principal""",
-        (table.id, f"{days} days"))
+        (table.id, f"{days} days"), op_timeout=30)
     by_column = meta._read(
         """SELECT col, count(*) AS queries, array_agg(DISTINCT principal) AS readers
            FROM (SELECT unnest(columns) AS col, principal FROM read_log
                  WHERE table_id = %s AND allowed AND at > now() - %s::INTERVAL)
            GROUP BY col""",
-        (table.id, f"{days} days"))
+        (table.id, f"{days} days"), op_timeout=30)
     col_stats = {r["col"]: r for r in by_column}
     columns = []
     for c in table.schema.columns:
