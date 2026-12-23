@@ -17,11 +17,13 @@ import threading
 import time
 from dataclasses import dataclass
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 
+from .limits import RateLimiter, too_many
 from .meta import AlreadyExists, MetaStore, Table
 
 PRIVILEGES = ("read", "write")
+MAX_CACHED_KEYS = 10_000
 
 ACL_DDL = """
 CREATE TABLE IF NOT EXISTS principals (
@@ -100,8 +102,17 @@ class AccessStore:
         row = self.meta._read("SELECT name, is_admin FROM principals WHERE key_hash = %s", (h,), one=True)
         p = Principal(row["name"], row["is_admin"]) if row else None
         with self._lock:
+            if len(self._cache) >= MAX_CACHED_KEYS:  # someone is guessing keys
+                self._cache.clear()
             self._cache[h] = (now + self._ttl, p)
         return p
+
+    def is_known(self, key: str) -> bool:
+        """Whether a key was valid moments ago, without asking the metadata
+        store. Keeps users working who share an address with an attacker."""
+        with self._lock:
+            hit = self._cache.get(hash_key(key))
+        return hit is not None and hit[1] is not None
 
     # ---- grants -----------------------------------------------------------
 
@@ -151,15 +162,26 @@ class AccessStore:
         return rows
 
 
-def auth_dependency(access: AccessStore):
-    """A FastAPI dependency that turns the Authorization header into a Principal."""
-    def current_principal(authorization: str | None = Header(default=None)) -> Principal:
+def auth_dependency(access: AccessStore, rate: float = 0, bad_key_rate: float = 0):
+    """A FastAPI dependency that turns the Authorization header into a
+    Principal, and holds each to `rate` requests per second. An address that
+    keeps sending wrong keys is refused before the key is even looked up."""
+    requests, bad_keys = RateLimiter(rate), RateLimiter(bad_key_rate)
+
+    def current_principal(request: Request, authorization: str | None = Header(default=None)) -> Principal:
+        address = request.client.host if request.client else ""
         if not authorization or not authorization.lower().startswith("bearer "):
             raise HTTPException(401, "missing API key (Authorization: Bearer <key>)",
                                 headers={"WWW-Authenticate": "Bearer"})
-        p = access.authenticate(authorization[7:].strip())
+        key = authorization[7:].strip()
+        if (wait := bad_keys.take(address, tokens=0)) and not access.is_known(key):
+            raise too_many("too many requests with an invalid API key", wait)
+        p = access.authenticate(key)
         if p is None:
+            bad_keys.take(address)
             raise HTTPException(401, "invalid API key", headers={"WWW-Authenticate": "Bearer"})
+        if wait := requests.take(p.name):
+            raise too_many(f"{p.name} sent more than {rate:g} requests per second", wait)
         return p
 
     return current_principal

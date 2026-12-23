@@ -76,4 +76,4 @@ One answer holds at most 10,000 rows. If a result had to be cut, you get a `Trun
 
 ## Errors
 
-All are subclasses of `SuperstoreError`: `BadRequest`, `AuthError`, `PermissionDenied`, `NotFound`, `TableExists`, `SchemaMismatch`, `VersionExpired` and `Unavailable` (no answer after all retries).
+All are subclasses of `SuperstoreError`: `BadRequest`, `AuthError`, `PermissionDenied`, `NotFound`, `TableExists`, `SchemaMismatch`, `VersionExpired`, `RateLimited` (too many requests, also after waiting and retrying) and `Unavailable` (no answer after all retries).

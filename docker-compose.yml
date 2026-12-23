@@ -2,6 +2,10 @@
 #   - 3-node CockroachDB cluster for metadata (tables, versions, file lists)
 #   - SeaweedFS as the S3-compatible object store for Parquet files
 #   - the write API, the background compactor and the SQL read gateway
+#
+# The database and the object store run without TLS, and the database without
+# passwords, so all ports are only open to this machine. Before opening the two
+# APIs to a network, set SUPERSTORE_ADMIN_KEY and put a TLS proxy in front.
 name: superstore-lite
 
 x-roach: &roach
@@ -18,19 +22,19 @@ services:
     <<: *roach
     hostname: roach1
     command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach1 --cache=.15 --max-sql-memory=.15
-    ports: ["26257:26257", "8080:8080"]   # SQL, admin UI
+    ports: ["127.0.0.1:26257:26257", "127.0.0.1:8080:8080"]   # SQL, admin UI
     volumes: [roach1:/cockroach/cockroach-data]
   roach2:
     <<: *roach
     hostname: roach2
     command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach2 --cache=.15 --max-sql-memory=.15
-    ports: ["26258:26257"]   # SQL
+    ports: ["127.0.0.1:26258:26257"]   # SQL
     volumes: [roach2:/cockroach/cockroach-data]
   roach3:
     <<: *roach
     hostname: roach3
     command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach3 --cache=.15 --max-sql-memory=.15
-    ports: ["26259:26257"]   # SQL
+    ports: ["127.0.0.1:26259:26257"]   # SQL
     volumes: [roach3:/cockroach/cockroach-data]
 
   # One-shot: initialize the cluster (a no-op if already done) and create the database.
@@ -51,10 +55,10 @@ services:
   # S3-compatible object store. MinIO no longer publishes community images on
   # Docker Hub, so the stack uses SeaweedFS; any S3 endpoint works.
   s3:
-    image: chrislusf/seaweedfs:latest
+    image: chrislusf/seaweedfs:4.59
     command: server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -volume.max=50 -master.volumeSizeLimitMB=1024
     restart: unless-stopped
-    ports: ["8333:8333"]
+    ports: ["127.0.0.1:8333:8333"]
     volumes:
       - s3data:/data
       - ./deploy/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
@@ -76,7 +80,12 @@ services:
     command: write-api
     environment: *env
     restart: unless-stopped
-    ports: ["7001:7001"]
+    ports: ["127.0.0.1:7001:7001"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:7001/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
     depends_on:
       migrate: { condition: service_completed_successfully }
       s3: { condition: service_started }
@@ -97,7 +106,12 @@ services:
       <<: *env
       SUPERSTORE_CACHE_DIR: /var/lib/superstore/cache
     restart: unless-stopped
-    ports: ["7002:7002"]
+    ports: ["127.0.0.1:7002:7002"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:7002/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
     volumes: [cache:/var/lib/superstore/cache]
     depends_on:
       migrate: { condition: service_completed_successfully }

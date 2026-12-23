@@ -16,6 +16,7 @@ from .blob import BlobStore
 from .compactor import wait_visible
 from .errors import answer_503_when_unavailable
 from .groupcommit import GroupCommitter
+from .limits import BodyLimit, Limits
 from .meta import AlreadyExists, DataFile, MetaStore, NotFound, Table
 from .schema import Column, Schema, SchemaError, valid_ident
 
@@ -50,15 +51,18 @@ class GrantIn(BaseModel):
     privilege: str
 
 
-def create_app(meta: MetaStore, blobs: BlobStore, group_commit: bool = True) -> FastAPI:
+def create_app(meta: MetaStore, blobs: BlobStore, group_commit: bool = True,
+               limits: Limits | None = None) -> FastAPI:
     """group_commit batches concurrent appends to the same table into one
     metadata transaction (see groupcommit.py). Turn it off only to compare."""
+    limits = limits or Limits()
     app = FastAPI(title="Superstore-lite write API")
+    app.add_middleware(BodyLimit, max_bytes=limits.max_append_bytes)
     committer = GroupCommitter(meta) if group_commit else None
     app.state.committer = committer
     answer_503_when_unavailable(app)
     access = AccessStore(meta)
-    current = auth_dependency(access)
+    current = auth_dependency(access, limits.write_rate, limits.bad_key_rate)
 
     def get_table(name: str) -> Table:
         try:

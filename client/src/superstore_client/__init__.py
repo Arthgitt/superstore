@@ -10,13 +10,13 @@
 """
 
 from .client import AppendResult, Superstore
-from .errors import (AuthError, BadRequest, NotFound, PermissionDenied, SchemaMismatch, SuperstoreError,
-                     TableExists, Unavailable, VersionExpired)
+from .errors import (AuthError, BadRequest, NotFound, PermissionDenied, RateLimited, SchemaMismatch,
+                     SuperstoreError, TableExists, Unavailable, VersionExpired)
 from .result import QueryResult, TruncatedResult
 from .writer import BatchWriter
 
 __all__ = [
     "AppendResult", "AuthError", "BadRequest", "BatchWriter", "NotFound", "PermissionDenied", "QueryResult",
-    "SchemaMismatch", "Superstore", "SuperstoreError", "TableExists", "TruncatedResult", "Unavailable",
+    "RateLimited", "SchemaMismatch", "Superstore", "SuperstoreError", "TableExists", "TruncatedResult", "Unavailable",
     "VersionExpired",
 ]

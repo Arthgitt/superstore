@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 import superstore_client.client as client_module
-from superstore_client import (AuthError, BadRequest, NotFound, PermissionDenied, SchemaMismatch, Superstore,
+from superstore_client import (AuthError, BadRequest, NotFound, PermissionDenied, RateLimited, SchemaMismatch, Superstore,
                                TableExists, TruncatedResult, Unavailable, VersionExpired)
 
 APPENDED = {"seq": 7, "rows": 1, "duplicate": False, "visible": False}
@@ -82,12 +82,25 @@ def test_gives_up_after_the_retries():
 
 
 @pytest.mark.parametrize("status, error", [(400, BadRequest), (401, AuthError), (403, PermissionDenied),
-                                           (404, NotFound), (410, VersionExpired)])
+                                           (404, NotFound), (410, VersionExpired), (413, BadRequest)])
 def test_client_errors_are_typed_and_not_retried(status, error):
     s = Server((status, {"detail": "because"}))
     with pytest.raises(error, match="because") as e:
         s.client().query("SELECT 1")
     assert e.value.status == status and len(s.requests) == 1
+
+
+def test_waits_as_told_when_over_the_rate_limit(monkeypatch):
+    slept = []
+    monkeypatch.setattr(client_module.time, "sleep", slept.append)
+    replies = iter([httpx.Response(429, json={"detail": "slow down"}, headers={"Retry-After": "3"}),
+                    httpx.Response(201, json={})])
+    db = Superstore("key", transport=httpx.MockTransport(lambda r: next(replies)))
+    db.create_table("t", {"a": int})  # not repeatable after a lost answer, but nothing was done here
+    assert slept == [3.0]
+
+    with pytest.raises(RateLimited, match="slow down"):
+        Server((429, {"detail": "slow down"})).client(retries=1).query("SELECT 1")
 
 
 def test_create_table_types():

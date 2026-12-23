@@ -29,6 +29,7 @@ from pydantic import BaseModel
 from .acl import AccessStore, Principal, auth_dependency
 from .blob import BlobStore
 from .errors import answer_503_when_unavailable
+from .limits import BodyLimit, Limits, QuerySlots, query_deadline
 from .lineage import Lineage
 from .meta import DataFile, MetaStore, NoSuchVersion, NotFound, Table, VersionExpired
 from .schema import valid_ident
@@ -101,7 +102,9 @@ def _jsonable(v: Any) -> Any:
 
 class Gateway:
     def __init__(self, meta: MetaStore, blobs: BlobStore, cache_dir: str,
-                 access: AccessStore, usage: UsageLog):
+                 access: AccessStore, usage: UsageLog, limits: Limits):
+        self.limits = limits
+        self.slots = QuerySlots(limits)
         self.meta = meta
         self.access = access
         self.usage = usage
@@ -110,7 +113,11 @@ class Gateway:
         # Locked down: queries can only read files inside the cache directory,
         # cannot load extensions, and cannot change these settings.
         self.db = duckdb.connect(":memory:")
-        for stmt in (  # order matters: allowed_directories must be set first
+        spill = os.path.join(self.cache.root, "_spill")
+        for stmt in (  # order matters: directories must be set before access is cut
+            f"SET temp_directory = {_sql_str(spill)}",
+            f"SET max_temp_directory_size = {_sql_str(limits.query_temp_disk)}",
+            f"SET memory_limit = {_sql_str(limits.query_memory)}",
             f"SET allowed_directories = [{_sql_str(self.cache.root)}]",
             "SET enable_external_access = false",
             "SET autoinstall_known_extensions = false",
@@ -120,6 +127,10 @@ class Gateway:
             self.db.execute(stmt)
 
     def query(self, req: QueryIn, who: Principal) -> dict[str, Any]:
+        with self.slots.slot():
+            return self._query(req, who)
+
+    def _query(self, req: QueryIn, who: Principal) -> dict[str, Any]:
         start = time.perf_counter()
         if not req.sql.strip():
             raise HTTPException(400, "sql is required")
@@ -184,10 +195,11 @@ class Gateway:
                 resolved[table.name] = version
 
             try:
-                cur = conn.execute(req.sql, req.params)
-                columns = [d[0] for d in cur.description]
-                types = [str(d[1]) for d in cur.description]
-                rows = cur.fetchmany(max_rows + 1)
+                with query_deadline(conn, self.limits.query_seconds):
+                    cur = conn.execute(req.sql, req.params)
+                    columns = [d[0] for d in cur.description]
+                    types = [str(d[1]) for d in cur.description]
+                    rows = cur.fetchmany(max_rows + 1)
             except duckdb.Error as e:
                 raise HTTPException(400, str(e)) from None
         finally:
@@ -210,17 +222,20 @@ class Gateway:
         }
 
 
-def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str) -> FastAPI:
+def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str, limits: Limits | None = None) -> FastAPI:
+    limits = limits or Limits()
     access = AccessStore(meta)
     usage = UsageLog(meta)
-    gw = Gateway(meta, blobs, cache_dir, access, usage)
-    current = auth_dependency(access)
+    gw = Gateway(meta, blobs, cache_dir, access, usage, limits)
+    current = auth_dependency(access, limits.read_rate, limits.bad_key_rate)
+
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
         usage.close()  # write out buffered usage events on shutdown
 
     app = FastAPI(title="Superstore-lite read gateway", lifespan=lifespan)
+    app.add_middleware(BodyLimit, max_bytes=limits.max_query_bytes)
     answer_503_when_unavailable(app)
     app.state.gateway = gw
     app.state.usage = usage

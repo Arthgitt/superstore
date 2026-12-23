@@ -29,6 +29,7 @@ import time
 import uvicorn
 
 from .blob import BlobStore, S3Config
+from .limits import Limits
 from .meta import MetaStore
 
 log = logging.getLogger("superstore")
@@ -253,12 +254,12 @@ def main() -> None:
         from .write_api import create_app
 
         group = _env("SUPERSTORE_GROUP_COMMIT", "on").lower() not in ("off", "0", "false")
-        app, port = create_app(meta, blobs, group_commit=group), args.port or int(_env("SUPERSTORE_WRITE_PORT", "7001"))
+        app, port = create_app(meta, blobs, group, Limits.from_env()), args.port or int(_env("SUPERSTORE_WRITE_PORT", "7001"))
     else:
         from .read_api import create_app
 
         cache = _env("SUPERSTORE_CACHE_DIR", "./cache")
-        app, port = create_app(meta, blobs, cache), args.port or int(_env("SUPERSTORE_READ_PORT", "7002"))
+        app, port = create_app(meta, blobs, cache, Limits.from_env()), args.port or int(_env("SUPERSTORE_READ_PORT", "7002"))
     uvicorn.run(app, host=args.host, port=port, log_level="info")
 
 

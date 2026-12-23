@@ -168,9 +168,11 @@ class Superstore:
         a second delivery is not harmless, so only failures to connect are retried."""
         content = None if body is None else json.dumps(body, default=_encode, allow_nan=False).encode()
         headers = {} if body is None else {"Content-Type": "application/json"}
+        asked_to_wait = 0.0
         for attempt in range(self._retries + 1):
             if attempt:
-                time.sleep(min(0.1 * 2 ** (attempt - 1), 2.0) * random.uniform(0.5, 1.0))
+                time.sleep(max(asked_to_wait, min(0.1 * 2 ** (attempt - 1), 2.0) * random.uniform(0.5, 1.0)))
+                asked_to_wait = 0.0
             try:
                 r = self._http.request(method, url, content=content, headers=headers,
                                        timeout=self._timeout if timeout is None else timeout)
@@ -183,6 +185,10 @@ class Superstore:
             if r.is_success:
                 return r.json()
             error = from_response(r)
+            if r.status_code == 429:  # over a rate limit: nothing was done, so any call can be repeated
+                after = r.headers.get("Retry-After", "")
+                asked_to_wait = min(float(after), 10.0) if after.isdigit() else 0.0
+                continue
             if r.status_code < 500 or not repeatable:
                 raise error
         raise error

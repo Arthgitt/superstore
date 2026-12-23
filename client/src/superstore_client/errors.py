@@ -45,8 +45,12 @@ class Unavailable(SuperstoreError):
     committed; repeat it with the same idempotency key to find out safely."""
 
 
+class RateLimited(SuperstoreError):
+    """Still over a rate limit after all retries. Nothing was stored."""
+
+
 _BY_STATUS = {400: BadRequest, 401: AuthError, 403: PermissionDenied, 404: NotFound, 409: TableExists,
-              410: VersionExpired, 422: BadRequest}
+              410: VersionExpired, 413: BadRequest, 422: BadRequest, 429: RateLimited}
 
 
 def from_response(r: httpx.Response) -> SuperstoreError:

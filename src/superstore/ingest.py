@@ -140,7 +140,7 @@ class Ingester:
                     rec.seq = r.json()["seq"]
                     rec.committed_at = time.monotonic()
                     return
-                if r.status_code < 500:  # a client error will not fix itself
+                if r.status_code < 500 and r.status_code != 429:  # a client error will not fix itself
                     raise RuntimeError(f"append to {rec.table}: {r.status_code} {r.text}")
             except httpx.TransportError:
                 pass
