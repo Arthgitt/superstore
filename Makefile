@@ -1,7 +1,7 @@
 .PHONY: install test e2e up infra down reset demo ingest bench
 
 install:
-	pip install -e ".[dev]"
+	pip install -e ".[dev]" -e "./client[pandas]"
 
 test:
 	pytest -q --ignore=tests/e2e

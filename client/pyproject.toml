@@ -1,0 +1,20 @@
+[project]
+name = "superstore-client"
+version = "0.1.0"
+description = "Python client for Superstore-lite: append rows, query with SQL"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.27"]
+
+[project.optional-dependencies]
+pandas = ["pandas>=2"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+superstore_client = ["py.typed"]

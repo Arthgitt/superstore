@@ -45,7 +45,8 @@ class Lineage:
             os.replace(tmp, path)
         return path
 
-    def columns_read(self, conn: duckdb.DuckDBPyConnection, sql: str, tables: list[Table]) -> dict[str, list[str]]:
+    def columns_read(self, conn: duckdb.DuckDBPyConnection, sql: str, tables: list[Table],
+                     params: list | dict | None = None) -> dict[str, list[str]]:
         """Map each table name to the sorted columns the query reads.
 
         conn must be a connection the caller owns; this creates temp views on
@@ -59,7 +60,7 @@ class Lineage:
                 select = ", ".join(f"t{t.id}__{c.name} AS {c.name}" for c in t.schema.columns)
                 conn.execute(f"CREATE OR REPLACE TEMP VIEW {t.name} AS SELECT {select} FROM read_parquet('{path}')")
                 names.append(t.name)
-            plan = conn.execute("EXPLAIN (FORMAT JSON) " + sql).fetchall()[0][1]
+            plan = conn.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchall()[0][1]
         finally:
             for n in names:
                 conn.execute(f"DROP VIEW IF EXISTS {n}")

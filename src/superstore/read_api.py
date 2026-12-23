@@ -36,9 +36,13 @@ from .usage import ReadEvent, UsageLog, readers_report, recent_reads
 
 DEFAULT_MAX_ROWS = 10_000
 
+Scalar = bool | int | float | str | None
+
 
 class QueryIn(BaseModel):
     sql: str
+    # Values for ? (a list) or $name (an object) placeholders in sql.
+    params: list[Scalar] | dict[str, Scalar] | None = None
     versions: dict[str, int] | None = None  # pin table -> version; default latest
     max_rows: int | None = None
 
@@ -150,7 +154,7 @@ class Gateway:
                 raise HTTPException(403, f"{who.name} does not have read on table {denied[0].name!r}")
 
             try:
-                columns_read = self.lineage.columns_read(conn, req.sql, tables) if tables else {}
+                columns_read = self.lineage.columns_read(conn, req.sql, tables, req.params) if tables else {}
             except duckdb.Error as e:  # e.g. a column that does not exist: the user's error
                 raise HTTPException(400, str(e)) from None
 
@@ -179,7 +183,7 @@ class Gateway:
                 resolved[table.name] = version
 
             try:
-                cur = conn.execute(req.sql)
+                cur = conn.execute(req.sql, req.params)
                 columns = [d[0] for d in cur.description]
                 types = [str(d[1]) for d in cur.description]
                 rows = cur.fetchmany(max_rows + 1)
