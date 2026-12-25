@@ -10,6 +10,7 @@ install:
 # Creates .env with random passwords; keeps what is already in it.
 setup:
 	@./scripts/setup.sh
+	@[ -f certs/ca.crt ] || docker compose run --rm certs   # before other containers mount it
 
 test:
 	pytest -q --ignore=tests/e2e
