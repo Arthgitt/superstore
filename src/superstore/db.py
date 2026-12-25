@@ -27,6 +27,8 @@ import psycopg
 from psycopg import errors as pgerr
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from . import metrics
+
 log = logging.getLogger("superstore.db")
 
 T = TypeVar("T")
@@ -154,10 +156,12 @@ class Database:
             except psycopg.Error as e:
                 if not _is_retryable(e, conn):
                     raise
+                conflict = isinstance(e, pgerr.SerializationFailure)
+                metrics.RETRIES.labels(metrics.service, "conflict" if conflict else "connection").inc()
                 pause = min(0.5, 0.002 * 2 ** min(attempt, 10)) * random.random()
                 if time.monotonic() + pause >= deadline:
                     raise MetadataUnavailable(f"metadata store unavailable: {e}") from e
-                if not isinstance(e, pgerr.SerializationFailure):
+                if not conflict:
                     log.info("metadata connection failed (%s); retrying", (str(e) or type(e).__name__).splitlines()[0])
             time.sleep(pause)
         raise RuntimeError("unreachable")

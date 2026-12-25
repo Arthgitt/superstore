@@ -1,0 +1,13 @@
+route:
+  receiver: RECEIVER
+  group_by: [alertname]
+  group_wait: 15s
+  repeat_interval: 12h
+receivers:
+  - name: none
+  - name: chat
+    slack_configs:
+      - api_url: WEBHOOK
+        send_resolved: true
+        title: '{{ if eq .Status "firing" }}Problem{{ else }}Solved{{ end }}: {{ .CommonLabels.alertname }}'
+        text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ end }}'

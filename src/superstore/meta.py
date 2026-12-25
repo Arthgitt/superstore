@@ -483,6 +483,15 @@ class MetaStore:
             raise VersionExpired(version)
         return [DataFile(r["file_key"], r["row_count"], r["size_bytes"]) for r in rows]
 
+    def health(self) -> dict[str, Any]:
+        """What monitoring wants to know, in one query."""
+        return self._read("""
+            SELECT (SELECT count(*) FROM tables) AS tables, count(s.seq) AS pending,
+                   coalesce(extract(epoch FROM now() - min(s.committed_at)), 0)::FLOAT8 AS oldest_seconds,
+                   coalesce((SELECT extract(epoch FROM finished_at) FROM last_backup), 0)::FLOAT8 AS last_backup
+            FROM tables AS t JOIN staged_batches AS s ON s.table_id = t.id AND s.seq > t.visible_seq
+            WHERE t.last_seq > t.visible_seq""", one=True)
+
     # ---- garbage collection -----------------------------------------------
 
     def gc_candidates(self, grace_seconds: float, limit: int = 1000) -> tuple[list[tuple[int, str]],

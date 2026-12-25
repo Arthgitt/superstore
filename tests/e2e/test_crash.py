@@ -22,13 +22,12 @@ import time
 import httpx
 import pytest
 
-from conftest import META_DSN, S3_ENDPOINT
+from conftest import META_DSN
 
 
 def compactor_process(**env) -> subprocess.Popen:
     full_env = os.environ | {
         "SUPERSTORE_META_DSN": META_DSN,
-        "SUPERSTORE_S3_ENDPOINT": S3_ENDPOINT,
         "SUPERSTORE_COMPACT_INTERVAL": "0.05",
     } | env
     return subprocess.Popen([sys.executable, "-m", "superstore.cli", "compactor"], env=full_env,

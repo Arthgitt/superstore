@@ -14,10 +14,11 @@ from botocore.exceptions import ClientError
 
 @dataclass
 class S3Config:
-    endpoint: str = "http://localhost:8333"
-    access_key: str = "superstore"
-    secret_key: str = "superstore-secret"
+    endpoint: str
+    access_key: str
+    secret_key: str
     bucket: str = "superstore"
+    ca: str | None = None  # check the server's certificate against this file, not the public CAs
 
 
 class BlobStore:
@@ -29,6 +30,7 @@ class BlobStore:
             aws_access_key_id=cfg.access_key,
             aws_secret_access_key=cfg.secret_key,
             region_name="us-east-1",
+            verify=cfg.ca,
             # The default timeouts are a minute each, times the retries.
             config=BotoConfig(s3={"addressing_style": "path"}, retries={"max_attempts": 5},
                               connect_timeout=3, read_timeout=30, max_pool_connections=50),

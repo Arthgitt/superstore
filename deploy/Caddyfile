@@ -1,0 +1,9 @@
+# See `make online`. Without a DOMAIN this serves https://write.localhost and
+# https://read.localhost with a certificate only this proxy trusts.
+write.{$DOMAIN} {
+	reverse_proxy write-api:7001
+}
+
+read.{$DOMAIN} {
+	reverse_proxy read-api:7002
+}

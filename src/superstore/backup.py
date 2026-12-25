@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS backup_lease (
     holder     UUID        NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL
 );
+-- At most one row, for monitoring.
+CREATE TABLE IF NOT EXISTS last_backup (
+    id          INT8        PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    backup_id   STRING      NOT NULL,
+    finished_at TIMESTAMPTZ NOT NULL
+);
 """
 
 
@@ -404,6 +410,8 @@ def create_backup(meta: MetaStore, blobs: BlobStore, target: Target, keep: int |
                     "metadata": metadata, "files": stored}
         lease.check()
         target.put(f"backups/{backup_id}/manifest.json", json.dumps(manifest, indent=1).encode())
+        meta.run_tx(lambda cur: cur.execute(
+            "UPSERT INTO last_backup (id, backup_id, finished_at) VALUES (1, %s, now())", (backup_id,)))
         deleted = _prune(target, keep, lease) if keep else 0
 
     out = _summary(manifest) | {"copied_files": copied, "copied_bytes": copied_bytes, "deleted_backups": deleted,
@@ -411,6 +419,33 @@ def create_backup(meta: MetaStore, blobs: BlobStore, target: Target, keep: int |
     log.info("backup %s: %d tables, %d rows, %d files (%d new, %d bytes) in %.1f s", backup_id, out["tables"],
              rows, len(stored), copied, copied_bytes, out["seconds"])
     return out
+
+
+def due_in(meta: MetaStore, target: Target, every: float) -> float:
+    """Seconds until the next scheduled backup. It counts from the newest one
+    there is, so restarts do not add backups that push older ones out. And an
+    empty warehouse is never due: after a loss, backups of nothing must not
+    replace the ones to restore from."""
+    if not meta.list_tables():
+        return 60
+    newest = _manifests(target)[-1:]
+    if not newest:
+        return 0
+    age = (datetime.now(timezone.utc) - datetime.fromisoformat(newest[0]["as_of"])).total_seconds()
+    return max(0.0, every - age)
+
+
+def run_schedule(meta: MetaStore, blobs: BlobStore, target: Target, every: float, keep: int | None) -> None:
+    while True:
+        pause = 300.0  # after a failure
+        try:
+            pause = due_in(meta, target, every)
+            if pause == 0:
+                create_backup(meta, blobs, target, keep)
+                continue
+        except Exception:  # noqa: BLE001 - the next one may work
+            log.exception("backup failed")
+        time.sleep(min(pause, 300.0))
 
 
 def _prune(target: Target, keep: int, lease: _Lease) -> int:
@@ -522,6 +557,8 @@ def restore_backup(meta: MetaStore, blobs: BlobStore, target: Target, backup_id:
                 insert()
 
     meta.run_tx(load, op_timeout=1800)
+    meta.run_tx(lambda cur: cur.execute(
+        "UPSERT INTO last_backup (id, backup_id, finished_at) VALUES (1, %s, %s)", (m["id"], m["as_of"])))
     out = _summary(m) | {"seconds": round(time.monotonic() - start, 1)}
     log.info("restored backup %s: %d tables, %d rows, %d files in %.1f s", m["id"], out["tables"], out["rows"],
              out["files"], out["seconds"])

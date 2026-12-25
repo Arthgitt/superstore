@@ -1,0 +1,37 @@
+groups:
+  - name: superstore
+    rules:
+      - alert: ServiceDown
+        expr: up{job="superstore"} == 0
+        for: 1m
+        annotations: { summary: "{{ $labels.instance }} is not running" }
+      - alert: DatabaseNodeDown
+        expr: up{job="cockroachdb"} == 0
+        for: 1m
+        annotations: { summary: "Database node {{ $labels.instance }} is down. Losing a second one stops all writes" }
+      - alert: MetadataUnavailable
+        expr: superstore_metadata_up == 0
+        for: 1m
+        annotations: { summary: "The compactor cannot reach the metadata database" }
+      - alert: NewDataNotReadable
+        expr: superstore_oldest_pending_seconds > 60
+        for: 1m
+        annotations: { summary: "Rows stored {{ $value | humanizeDuration }} ago still cannot be queried. Check the compactor's log" }
+      - alert: ServerErrors
+        expr: |
+          sum by (service) (rate(superstore_http_requests_total{status=~"5.."}[5m]))
+            / sum by (service) (rate(superstore_http_requests_total[5m])) > 0.05
+        for: 2m
+        annotations: { summary: "{{ $labels.service }} fails {{ $value | humanizePercentage }} of its requests" }
+      - alert: BackupMissing
+        expr: superstore_tables > 0 and time() - superstore_last_backup_timestamp_seconds > 26 * 3600
+        for: 15m
+        annotations: { summary: "There was no successful backup in the last 26 hours. Check the daily-backup log" }
+      - alert: DiskAlmostFull
+        expr: min(capacity_available / capacity) < 0.1
+        for: 5m
+        annotations: { summary: "Only {{ $value | humanizePercentage }} of the database's disk is free" }
+      - alert: LicenseExpiring
+        # 0 means that there is no license.
+        expr: min(seconds_until_license_expiry != 0) < 14 * 86400
+        annotations: { summary: "The CockroachDB license ends in {{ $value | humanizeDuration }}. Renew it at cockroachlabs.cloud" }

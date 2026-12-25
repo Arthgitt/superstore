@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Walks through the main features against a running stack (docker compose up -d).
+# Walks through the main features against a running stack (make up).
 set -euo pipefail
 W=${WRITE_API:-http://localhost:7001}
 R=${READ_API:-http://localhost:7002}
 T=demo_trades_$(date +%s)
-ADMIN=${SUPERSTORE_ADMIN_KEY:-dev-admin-key}
+ADMIN=${SUPERSTORE_ADMIN_KEY:-$(make -s -C "$(dirname "$0")/.." key)}
 KEY=$ADMIN   # the key the helpers below send; switched to the analyst's later
 
 jpost() { curl -sf -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -XPOST "$@"; echo; }

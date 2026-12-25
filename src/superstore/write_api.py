@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from . import parquet_writer
+from . import metrics, parquet_writer
 from .acl import PRIVILEGES, AccessStore, Principal, auth_dependency
 from .blob import BlobStore
 from .compactor import wait_visible
@@ -58,6 +58,7 @@ def create_app(meta: MetaStore, blobs: BlobStore, group_commit: bool = True,
     limits = limits or Limits()
     app = FastAPI(title="Superstore-lite write API")
     app.add_middleware(BodyLimit, max_bytes=limits.max_append_bytes)
+    app.add_middleware(metrics.HttpMetrics, name="write-api")
     committer = GroupCommitter(meta) if group_commit else None
     app.state.committer = committer
     answer_503_when_unavailable(app)
@@ -131,6 +132,8 @@ def create_app(meta: MetaStore, blobs: BlobStore, group_commit: bool = True,
             res = (committer.stage(table.id, req.idempotency_key, f) if committer
                    else meta.stage_append(table.id, req.idempotency_key, f))
             seq, duplicate = res.seq, res.duplicate
+            if not duplicate:
+                metrics.ROWS.inc(arrow.num_rows)
 
         visible = (wait_visible(meta, table.id, seq, req.wait_visible) if req.wait_visible
                    else meta.get_table_by_id(table.id).visible_seq >= seq)

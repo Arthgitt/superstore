@@ -2,8 +2,7 @@
 gateway in-process (real uvicorn servers) against the real CockroachDB
 cluster and object store from docker-compose:
 
-    docker compose up -d roach1 roach2 roach3 roach-init s3
-    SUPERSTORE_E2E=1 pytest tests/e2e -v
+    make infra e2e
 """
 
 from __future__ import annotations
@@ -21,13 +20,13 @@ import uvicorn
 
 from superstore import read_api, write_api
 from superstore.acl import AccessStore
-from superstore.blob import BlobStore, S3Config
-from superstore.cli import DEFAULT_META_DSN
+from superstore.blob import BlobStore
+from superstore.config import load_env_file, meta_dsn, s3_config
 from superstore.compactor import Compactor, CompactorConfig
 from superstore.meta import MetaStore
 
-META_DSN = os.environ.get("SUPERSTORE_META_DSN", DEFAULT_META_DSN)
-S3_ENDPOINT = os.environ.get("SUPERSTORE_S3_ENDPOINT", "http://localhost:8333")
+load_env_file()
+META_DSN = meta_dsn()
 ADMIN_KEY = "test-admin-key"
 
 
@@ -125,7 +124,7 @@ def stack(tmp_path_factory) -> Stack:
     meta = MetaStore(META_DSN)
     meta.migrate()
     AccessStore(meta).ensure_admin("admin", ADMIN_KEY)
-    blobs = BlobStore(S3Config(endpoint=S3_ENDPOINT))
+    blobs = BlobStore(s3_config())
     blobs.ensure_bucket()
     w_url, w = _serve(write_api.create_app(meta, blobs))
     read_app = read_api.create_app(meta, blobs, str(tmp_path_factory.mktemp("cache")))

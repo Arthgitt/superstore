@@ -13,9 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -26,12 +24,14 @@ import duckdb
 from fastapi import Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
+from . import metrics
 from .acl import AccessStore, Principal, auth_dependency
 from .blob import BlobStore
+from .cache import FileCache, Lease
 from .errors import answer_503_when_unavailable
 from .limits import BodyLimit, Limits, QuerySlots, query_deadline
 from .lineage import Lineage
-from .meta import DataFile, MetaStore, NoSuchVersion, NotFound, Table, VersionExpired
+from .meta import MetaStore, NoSuchVersion, NotFound, Table, VersionExpired
 from .schema import valid_ident
 from .sqlrefs import QueryRejected, parse_refs
 from .usage import ReadEvent, UsageLog, readers_report, recent_reads
@@ -47,41 +47,6 @@ class QueryIn(BaseModel):
     params: list[Scalar] | dict[str, Scalar] | None = None
     versions: dict[str, int] | None = None  # pin table -> version; default latest
     max_rows: int | None = None
-
-
-class FileCache:
-    """Local copies of data files. Files are immutable, so a cached copy never
-    goes stale. Concurrent requests for the same file share one download."""
-
-    def __init__(self, root: str, blobs: BlobStore):
-        self.root = os.path.abspath(root)
-        os.makedirs(self.root, exist_ok=True)
-        self.blobs = blobs
-        self._lock = threading.Lock()
-        self._key_locks: dict[str, threading.Lock] = {}
-        self._pool = ThreadPoolExecutor(max_workers=8)
-
-    def _path(self, key: str) -> str:
-        path = os.path.abspath(os.path.join(self.root, key))
-        if not path.startswith(self.root + os.sep):
-            raise ValueError(f"bad file key {key!r}")
-        return path
-
-    def _ensure(self, key: str) -> str:
-        path = self._path(key)
-        if os.path.exists(path):
-            return path
-        with self._lock:
-            lock = self._key_locks.setdefault(key, threading.Lock())
-        with lock:
-            if not os.path.exists(path):
-                self.blobs.download(key, path)
-        with self._lock:
-            self._key_locks.pop(key, None)
-        return path
-
-    def fetch(self, files: list[DataFile]) -> list[str]:
-        return list(self._pool.map(lambda f: self._ensure(f.key), files))
 
 
 def _sql_str(s: str) -> str:
@@ -102,13 +67,13 @@ def _jsonable(v: Any) -> Any:
 
 class Gateway:
     def __init__(self, meta: MetaStore, blobs: BlobStore, cache_dir: str,
-                 access: AccessStore, usage: UsageLog, limits: Limits):
+                 access: AccessStore, usage: UsageLog, limits: Limits, cache_bytes: int):
         self.limits = limits
         self.slots = QuerySlots(limits)
         self.meta = meta
         self.access = access
         self.usage = usage
-        self.cache = FileCache(cache_dir, blobs)
+        self.cache = FileCache(cache_dir, blobs, cache_bytes)
         self.lineage = Lineage(os.path.join(self.cache.root, "_shadow"))
         # Locked down: queries can only read files inside the cache directory,
         # cannot load extensions, and cannot change these settings.
@@ -127,10 +92,11 @@ class Gateway:
             self.db.execute(stmt)
 
     def query(self, req: QueryIn, who: Principal) -> dict[str, Any]:
-        with self.slots.slot():
-            return self._query(req, who)
+        # The lease keeps the files this query reads in the cache until it is done.
+        with self.slots.slot(), metrics.QUERIES.track_inprogress(), self.cache.lease() as files_in_use:
+            return self._query(req, who, files_in_use)
 
-    def _query(self, req: QueryIn, who: Principal) -> dict[str, Any]:
+    def _query(self, req: QueryIn, who: Principal, files_in_use: Lease) -> dict[str, Any]:
         start = time.perf_counter()
         if not req.sql.strip():
             raise HTTPException(400, "sql is required")
@@ -185,7 +151,7 @@ class Gateway:
                     ) from None
                 if files:
                     try:
-                        paths = self.cache.fetch(files)
+                        paths = files_in_use.fetch(files)
                     except Exception as e:  # noqa: BLE001
                         raise HTTPException(502, f"fetching data files: {e}") from None
                     body = f"SELECT * FROM read_parquet([{', '.join(_sql_str(p) for p in paths)}])"
@@ -222,11 +188,12 @@ class Gateway:
         }
 
 
-def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str, limits: Limits | None = None) -> FastAPI:
+def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str, limits: Limits | None = None,
+               cache_bytes: int = 10 << 30) -> FastAPI:
     limits = limits or Limits()
     access = AccessStore(meta)
     usage = UsageLog(meta)
-    gw = Gateway(meta, blobs, cache_dir, access, usage, limits)
+    gw = Gateway(meta, blobs, cache_dir, access, usage, limits, cache_bytes)
     current = auth_dependency(access, limits.read_rate, limits.bad_key_rate)
 
     @contextlib.asynccontextmanager
@@ -236,6 +203,7 @@ def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str, limits: Limits
 
     app = FastAPI(title="Superstore-lite read gateway", lifespan=lifespan)
     app.add_middleware(BodyLimit, max_bytes=limits.max_query_bytes)
+    app.add_middleware(metrics.HttpMetrics, name="read-api")
     answer_503_when_unavailable(app)
     app.state.gateway = gw
     app.state.usage = usage

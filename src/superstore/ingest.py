@@ -63,7 +63,7 @@ class BatchRecord:
 class IngestConfig:
     write_url: str = "http://localhost:7001"
     read_url: str = "http://localhost:7002"
-    api_key: str = "dev-admin-key"
+    api_key: str = ""
     trades_table: str = "live_trades"
     quotes_table: str = "live_quotes"
     duration: float = 30.0       # seconds of sending

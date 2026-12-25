@@ -1,76 +1,111 @@
-# Local Superstore-lite stack:
+# Superstore-lite stack:
 #   - 3-node CockroachDB cluster for metadata (tables, versions, file lists)
 #   - SeaweedFS as the S3-compatible object store for Parquet files
 #   - the write API, the background compactor and the SQL read gateway
+#   - a daily backup into ./backups
+# Optional profiles: `monitoring` (make monitoring) and `online` (make online).
 #
-# The database and the object store run without TLS, and the database without
-# passwords, so all ports are only open to this machine. Before opening the two
-# APIs to a network, set SUPERSTORE_ADMIN_KEY and put a TLS proxy in front.
+# Passwords come from .env and certificates from ./certs; `make up` creates
+# both the first time. All connections to the database and the object store are
+# encrypted. Ports are only open to this machine; the `online` profile is the
+# way to open the two APIs to others.
 name: superstore-lite
 
 x-roach: &roach
   image: cockroachdb/cockroach:v25.2.2
   restart: unless-stopped
+  depends_on:
+    certs: { condition: service_completed_successfully }
   healthcheck:
-    test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
+    test: ["CMD", "curl", "-sfk", "https://localhost:8080/health"]
     interval: 3s
     timeout: 3s
     retries: 40
 
 services:
+  # One-shot: a private certificate authority and the certificates it signs.
+  # Does nothing if they exist. Only this container ever sees the CA's key.
+  certs:
+    image: cockroachdb/cockroach:v25.2.2
+    entrypoint: ["/bin/bash", "/make-certs.sh"]
+    volumes:
+      - ./certs:/certs
+      - ./deploy/make-certs.sh:/make-certs.sh:ro
+    restart: "no"
+
   roach1:
     <<: *roach
     hostname: roach1
-    command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach1 --cache=.15 --max-sql-memory=.15
-    ports: ["127.0.0.1:26257:26257", "127.0.0.1:8080:8080"]   # SQL, admin UI
-    volumes: [roach1:/cockroach/cockroach-data]
+    command: start --certs-dir=/certs --join=roach1,roach2,roach3 --advertise-addr=roach1 --cache=.15 --max-sql-memory=.15
+    ports: ["127.0.0.1:26257:26257", "127.0.0.1:8080:8080"]   # SQL, admin UI (https)
+    volumes: ["roach1:/cockroach/cockroach-data", "./certs/node:/certs:ro"]
   roach2:
     <<: *roach
     hostname: roach2
-    command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach2 --cache=.15 --max-sql-memory=.15
+    command: start --certs-dir=/certs --join=roach1,roach2,roach3 --advertise-addr=roach2 --cache=.15 --max-sql-memory=.15
     ports: ["127.0.0.1:26258:26257"]   # SQL
-    volumes: [roach2:/cockroach/cockroach-data]
+    volumes: ["roach2:/cockroach/cockroach-data", "./certs/node:/certs:ro"]
   roach3:
     <<: *roach
     hostname: roach3
-    command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach3 --cache=.15 --max-sql-memory=.15
+    command: start --certs-dir=/certs --join=roach1,roach2,roach3 --advertise-addr=roach3 --cache=.15 --max-sql-memory=.15
     ports: ["127.0.0.1:26259:26257"]   # SQL
-    volumes: [roach3:/cockroach/cockroach-data]
+    volumes: ["roach3:/cockroach/cockroach-data", "./certs/node:/certs:ro"]
 
-  # One-shot: initialize the cluster (a no-op if already done) and create the database.
+  # One-shot: initialize the cluster (a no-op if already done), then create the
+  # database and the application's user, and set the license key if .env has one.
   roach-init:
     image: cockroachdb/cockroach:v25.2.2
     depends_on: [roach1, roach2, roach3]
-    entrypoint: ["/bin/bash", "-c"]
-    command:
-      - |
-        for i in $$(seq 1 60); do
-          out=$$(./cockroach init --insecure --host=roach1 2>&1) && break
-          echo "$$out" | grep -q "already been initialized" && break
-          sleep 2
-        done
-        until ./cockroach sql --insecure --host=roach1 -e "CREATE DATABASE IF NOT EXISTS superstore"; do sleep 2; done
+    entrypoint: ["/bin/bash", "/init-cluster.sh"]
+    environment:
+      DB_PASSWORD: ${SUPERSTORE_DB_PASSWORD:?is not set. Run make up, which creates .env}
+      LICENSE: ${COCKROACH_LICENSE:-}
+    volumes:
+      - ./certs/root:/certs:ro
+      - ./deploy/init-cluster.sh:/init-cluster.sh:ro
     restart: "no"
 
+  # A SQL shell as the database's root user: make sql
+  sql:
+    image: cockroachdb/cockroach:v25.2.2
+    profiles: [tools]
+    entrypoint: ["./cockroach", "sql", "--certs-dir=/certs", "--host=roach1", "--database=superstore"]
+    volumes: ["./certs/root:/certs:ro"]
+
   # S3-compatible object store. MinIO no longer publishes community images on
-  # Docker Hub, so the stack uses SeaweedFS; any S3 endpoint works.
+  # Docker Hub, so the stack uses SeaweedFS; any S3 endpoint works. Only its S3
+  # port, which checks keys, listens outside the container.
   s3:
     image: chrislusf/seaweedfs:4.59
-    command: server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -volume.max=50 -master.volumeSizeLimitMB=1024
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        umask 077
+        printf '{"identities":[{"name":"superstore","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Admin","Read","Write","List","Tagging"]}]}' \
+          superstore "$$S3_SECRET" > /tmp/s3.json
+        exec weed server -dir=/data -ip=127.0.0.1 -ip.bind=127.0.0.1 -volume.max=50 -master.volumeSizeLimitMB=1024 \
+          -s3 -s3.ip.bind=0.0.0.0 -s3.port=8333 -s3.config=/tmp/s3.json -s3.cert.file=/certs/node.crt -s3.key.file=/certs/node.key
+    environment:
+      S3_SECRET: ${SUPERSTORE_S3_SECRET_KEY:?is not set. Run make up, which creates .env}
     restart: unless-stopped
+    depends_on:
+      certs: { condition: service_completed_successfully }
     ports: ["127.0.0.1:8333:8333"]
-    volumes:
-      - s3data:/data
-      - ./deploy/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+    volumes: ["s3data:/data", "./certs/s3:/certs:ro"]
 
   migrate:
     build: .
     image: superstore-lite:dev
     command: migrate
     environment: &env
-      SUPERSTORE_META_DSN: postgresql://root@roach1:26257,roach2:26257,roach3:26257/superstore?sslmode=disable&load_balance_hosts=random
-      SUPERSTORE_S3_ENDPOINT: http://s3:8333
-      SUPERSTORE_ADMIN_KEY: ${SUPERSTORE_ADMIN_KEY:-dev-admin-key}   # change outside local dev
+      SUPERSTORE_META_DSN: postgresql://superstore@roach1:26257,roach2:26257,roach3:26257/superstore?sslmode=verify-full&sslrootcert=/certs/ca.crt&load_balance_hosts=random
+      SUPERSTORE_DB_PASSWORD: ${SUPERSTORE_DB_PASSWORD:?is not set. Run make up, which creates .env}
+      SUPERSTORE_S3_ENDPOINT: https://s3:8333
+      SUPERSTORE_S3_SECRET_KEY: ${SUPERSTORE_S3_SECRET_KEY:?is not set. Run make up, which creates .env}
+      SUPERSTORE_CA: /certs/ca.crt
+      SUPERSTORE_ADMIN_KEY: ${SUPERSTORE_ADMIN_KEY:?is not set. Run make up, which creates .env}
+    volumes: &ca ["./certs/ca.crt:/certs/ca.crt:ro"]
     depends_on:
       roach-init: { condition: service_completed_successfully }
     restart: "no"
@@ -78,7 +113,13 @@ services:
   write-api:
     image: superstore-lite:dev
     command: write-api
-    environment: *env
+    environment: &server
+      <<: *env
+      SUPERSTORE_METRICS_PORT: 9100   # not published; Prometheus reads it from inside
+      # Requests come from this machine or from the `online` proxy, which sets
+      # X-Forwarded-For itself. So the address in it can be believed.
+      FORWARDED_ALLOW_IPS: "*"
+    volumes: *ca
     restart: unless-stopped
     ports: ["127.0.0.1:7001:7001"]
     healthcheck:
@@ -93,7 +134,8 @@ services:
   compactor:
     image: superstore-lite:dev
     command: compactor
-    environment: *env
+    environment: *server
+    volumes: *ca
     restart: unless-stopped
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -103,8 +145,9 @@ services:
     image: superstore-lite:dev
     command: read-api
     environment:
-      <<: *env
+      <<: *server
       SUPERSTORE_CACHE_DIR: /var/lib/superstore/cache
+      SUPERSTORE_CACHE_BYTES: ${SUPERSTORE_CACHE_BYTES:-}
     restart: unless-stopped
     ports: ["127.0.0.1:7002:7002"]
     healthcheck:
@@ -112,22 +155,95 @@ services:
       interval: 3s
       timeout: 5s
       retries: 20
-    volumes: [cache:/var/lib/superstore/cache]
+    volumes: ["cache:/var/lib/superstore/cache", "./certs/ca.crt:/certs/ca.crt:ro"]
     depends_on:
       migrate: { condition: service_completed_successfully }
       s3: { condition: service_started }
 
-  # Not part of `up`. See `make backup` and `make restore`. ./backups is on the
-  # same machine as the data: copy it elsewhere, or back up to s3://bucket/prefix.
-  backup:
+  # A backup a day, keeping the newest 7. ./backups is on the same machine as
+  # the data: copy it elsewhere, or change --to into s3://bucket/prefix.
+  daily-backup:
     image: superstore-lite:dev
-    profiles: [tools]
-    command: backup --to /backups
+    command: backup --to /backups --every 24 --keep 7
     environment: *env
-    volumes: [./backups:/backups]
+    restart: unless-stopped
+    volumes: ["./backups:/backups", "./certs/ca.crt:/certs/ca.crt:ro"]
     depends_on:
       migrate: { condition: service_completed_successfully }
       s3: { condition: service_started }
+
+  # For make backup, verify-backup and restore.
+  backup:
+    image: superstore-lite:dev
+    profiles: [tools]
+    environment: *env
+    volumes: ["./backups:/backups", "./certs/ca.crt:/certs/ca.crt:ro"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      s3: { condition: service_started }
+
+  # ---- make monitoring ---------------------------------------------------
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [monitoring]
+    command: --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.retention.time=30d
+    restart: unless-stopped
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./certs/ca.crt:/certs/ca.crt:ro
+      - prometheus:/prometheus
+
+  # Sends alerts to Slack, or to Discord with a webhook URL that ends in /slack.
+  # Without ALERT_WEBHOOK in .env they are only shown at http://localhost:9093.
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    profiles: [monitoring]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -n "$$WEBHOOK" ]; then receiver=chat; else receiver=none; WEBHOOK=http://localhost/unused; fi
+        sed -e "s|RECEIVER|$$receiver|" -e "s|WEBHOOK|$$WEBHOOK|" /etc/alertmanager.yml > /tmp/alertmanager.yml
+        exec /bin/alertmanager --config.file=/tmp/alertmanager.yml --storage.path=/alertmanager
+    environment:
+      WEBHOOK: ${ALERT_WEBHOOK:-}
+    restart: unless-stopped
+    ports: ["127.0.0.1:9093:9093"]
+    volumes: ["./deploy/alertmanager.yml:/etc/alertmanager.yml:ro"]
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: [monitoring]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?is not set. Run make monitoring, which adds it to .env}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/superstore.json
+    restart: unless-stopped
+    ports: ["127.0.0.1:3000:3000"]
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+
+  # ---- make online -------------------------------------------------------
+
+  # Serves https://write.DOMAIN and https://read.DOMAIN, with certificates that
+  # it gets and renews by itself. Nothing else is reachable from outside.
+  proxy:
+    image: caddy:2.11.9
+    profiles: [online]
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on:
+      write-api: { condition: service_healthy }
+      read-api: { condition: service_healthy }
 
 volumes:
   roach1:
@@ -135,3 +251,6 @@ volumes:
   roach3:
   s3data:
   cache:
+  prometheus:
+  grafana:
+  caddy:

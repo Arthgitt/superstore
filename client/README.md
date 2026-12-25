@@ -9,13 +9,13 @@ pip install "./client[pandas]"    # adds to_pandas()
 
 ## Quick start
 
-Start the stack with `docker compose up -d --build`, then:
+Start the stack with `make up`, and use the admin key that `make key` prints:
 
 ```python
 from datetime import datetime, timezone
 from superstore_client import Superstore
 
-with Superstore(api_key="dev-admin-key") as db:
+with Superstore(api_key="sk_...") as db:
     db.create_table("runs", {"ts": datetime, "agent": str, "score": float}, if_not_exists=True)
 
     db.append("runs", [

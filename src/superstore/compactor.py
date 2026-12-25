@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from . import parquet_writer
+from . import metrics, parquet_writer
 from .blob import BlobStore
 from .meta import DataFile, MetaStore, PublishConflict
 
@@ -193,6 +193,7 @@ class Compactor:
                         stop.wait(idle)
                 except Exception:  # noqa: BLE001 - keep the loop alive; the next pass retries
                     log.exception("%s pass failed", name)
+                    metrics.LOOP_ERRORS.labels(name).inc()
                     stop.wait(idle * 5)
 
         log.info("compactor started (poll %.2fs, merge every %.1fs)", interval, merge_interval)
@@ -200,11 +201,27 @@ class Compactor:
                                   daemon=True, name="merge")
         collector = threading.Thread(target=loop, args=("gc", self.collect_garbage, gc_interval),
                                      daemon=True, name="gc")
+        watcher = threading.Thread(target=self._report_health, args=(stop,), daemon=True, name="health")
         merger.start()
         collector.start()
+        watcher.start()
         loop("compaction", self.compact_pending, interval)
         merger.join()
         collector.join()
+
+    def _report_health(self, stop: threading.Event, interval: float = 10.0) -> None:
+        while not stop.is_set():
+            try:
+                h = self.meta.health()
+                metrics.TABLES.set(h["tables"])
+                metrics.PENDING.set(h["pending"])
+                metrics.OLDEST_PENDING.set(max(0.0, h["oldest_seconds"]))
+                metrics.LAST_BACKUP.set(h["last_backup"])
+                metrics.METADATA_UP.set(1)
+            except Exception as e:  # noqa: BLE001
+                metrics.METADATA_UP.set(0)
+                log.warning("health check failed: %s", e)
+            stop.wait(interval)
 
     def run_in_thread(self, interval: float = 0.05) -> tuple[threading.Thread, threading.Event]:
         stop = threading.Event()

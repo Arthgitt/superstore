@@ -14,11 +14,12 @@ from datetime import datetime, timezone
 import psycopg
 import pytest
 
-from conftest import META_DSN, S3_ENDPOINT
+from conftest import META_DSN
 from superstore import backup, parquet_writer
 from superstore.acl import AccessStore
 from superstore.backup import BackupError, DirTarget, S3Target
-from superstore.blob import BlobStore, S3Config
+from superstore.blob import BlobStore
+from superstore.config import s3_config
 from superstore.compactor import Compactor, CompactorConfig
 from superstore.meta import DataFile, MetaStore, VersionExpired
 from superstore.schema import Column, Schema
@@ -40,7 +41,7 @@ class Warehouse:
         meta = MetaStore(META_DSN.replace("/superstore?", f"/{name}?") if "/superstore?" in META_DSN
                          else psycopg.conninfo.make_conninfo(META_DSN, dbname=name))
         meta.migrate()
-        blobs = BlobStore(S3Config(endpoint=S3_ENDPOINT, bucket=name.replace("_", "-")))
+        blobs = BlobStore(s3_config(bucket=name.replace("_", "-")))
         blobs.ensure_bucket()
         return cls(name, meta, blobs)
 
@@ -270,6 +271,21 @@ def test_a_missing_file_fails_the_backup(make, tmp_path):
     with pytest.raises(BackupError, match="cannot read"):
         backup.create_backup(a.meta, a.blobs, target)
     assert backup.list_backups(target) == []
+
+
+def test_schedule_counts_from_the_newest_backup(make, tmp_path):
+    a = make()
+    target = DirTarget(str(tmp_path))
+    assert backup.due_in(a.meta, target, 3600) > 0  # nothing to back up yet
+    a.meta.create_table("events", SCHEMA)
+    assert backup.due_in(a.meta, target, 3600) == 0
+    backup.create_backup(a.meta, a.blobs, target)
+    assert 3500 < backup.due_in(a.meta, target, 3600) <= 3600
+    assert backup.due_in(a.meta, target, 0) == 0
+    assert a.meta.health()["last_backup"] > time.time() - 60
+
+    b = make()  # an empty replacement must not push the good backups out
+    assert backup.due_in(b.meta, target, 0) > 0
 
 
 def test_one_backup_at_a_time_and_a_crashed_one_expires(make, tmp_path, monkeypatch):

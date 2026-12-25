@@ -16,27 +16,26 @@ PLACE is a directory or s3://bucket/prefix. For a bucket with another provider
 than the warehouse's own, set SUPERSTORE_BACKUP_S3_ENDPOINT, _ACCESS_KEY and
 _SECRET_KEY.
 
-Configuration comes from SUPERSTORE_* environment variables.
+Configuration comes from SUPERSTORE_* environment variables, or from .env in the
+current directory.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
-import os
 import time
 
 import uvicorn
 
+from . import metrics
 from .blob import BlobStore, S3Config
+from .config import ConfigError, admin_key, load_env_file, meta_dsn, s3_config
+from .config import env as _env
 from .limits import Limits
 from .meta import MetaStore
 
 log = logging.getLogger("superstore")
-
-
-def _env(key: str, default: str) -> str:
-    return os.environ.get(key) or default
 
 
 def _retry(what: str, fn, attempts: int = 30, delay: float = 2.0):
@@ -51,30 +50,12 @@ def _retry(what: str, fn, attempts: int = 30, delay: float = 2.0):
             time.sleep(delay)
 
 
-# All three CockroachDB nodes, in random order per connection. Any node can
-# serve any query, so this spreads the SQL work (parsing, planning, running
-# the transaction) over the cluster instead of putting all of it on the first
-# node, and a node that is down is skipped.
-DEFAULT_META_DSN = ("postgresql://root@localhost:26257,localhost:26258,localhost:26259/superstore"
-                    "?sslmode=disable&load_balance_hosts=random")
-
-
-def meta_dsn() -> str:
-    return _env("SUPERSTORE_META_DSN", DEFAULT_META_DSN)
-
-
 def open_meta(max_size: int = 32) -> MetaStore:
     return _retry("metadata store", lambda: MetaStore(meta_dsn(), max_size=max_size))
 
 
 def open_blobs() -> BlobStore:
-    cfg = S3Config(
-        endpoint=_env("SUPERSTORE_S3_ENDPOINT", "http://localhost:8333"),
-        access_key=_env("SUPERSTORE_S3_ACCESS_KEY", "superstore"),
-        secret_key=_env("SUPERSTORE_S3_SECRET_KEY", "superstore-secret"),
-        bucket=_env("SUPERSTORE_S3_BUCKET", "superstore"),
-    )
-    store = BlobStore(cfg)
+    store = BlobStore(s3_config())
     _retry("object store", store.ensure_bucket)
     return store
 
@@ -85,13 +66,12 @@ def backup_target(place: str):
     if not place.startswith("s3://"):
         return DirTarget(place)
     bucket, _, prefix = place.removeprefix("s3://").partition("/")
-    main = S3Config(endpoint=_env("SUPERSTORE_S3_ENDPOINT", S3Config.endpoint),
-                    access_key=_env("SUPERSTORE_S3_ACCESS_KEY", S3Config.access_key),
-                    secret_key=_env("SUPERSTORE_S3_SECRET_KEY", S3Config.secret_key))
+    main = s3_config()
     cfg = S3Config(endpoint=_env("SUPERSTORE_BACKUP_S3_ENDPOINT", main.endpoint),
                    access_key=_env("SUPERSTORE_BACKUP_S3_ACCESS_KEY", main.access_key),
                    secret_key=_env("SUPERSTORE_BACKUP_S3_SECRET_KEY", main.secret_key), bucket=bucket)
     if cfg.endpoint == main.endpoint:
+        cfg.ca = main.ca
         log.warning("the backup goes to the same object store as the data; losing that store loses both")
         if bucket == _env("SUPERSTORE_S3_BUCKET", "superstore"):
             raise SystemExit("the backup needs a bucket of its own")
@@ -118,13 +98,8 @@ def run_backup_command(args: argparse.Namespace, parser: argparse.ArgumentParser
             if isinstance(target, backup.S3Target):
                 target.blobs.ensure_bucket()
             meta, blobs = open_meta(), open_blobs()
-            while args.every:
-                started = time.monotonic()
-                try:
-                    print(json.dumps(backup.create_backup(meta, blobs, target, args.keep)), flush=True)
-                except Exception:  # noqa: BLE001 - the next one may work
-                    log.exception("backup failed")
-                time.sleep(max(0, args.every * 3600 - (time.monotonic() - started)))
+            if args.every:
+                backup.run_schedule(meta, blobs, target, args.every * 3600, args.keep)
             out = backup.create_backup(meta, blobs, target, args.keep)
     except backup.BackupError as e:
         raise SystemExit(f"error: {e}") from None
@@ -132,6 +107,14 @@ def run_backup_command(args: argparse.Namespace, parser: argparse.ArgumentParser
 
 
 def main() -> None:
+    load_env_file()
+    try:
+        _main()
+    except ConfigError as e:
+        raise SystemExit(f"error: {e}") from None
+
+
+def _main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     p = argparse.ArgumentParser(prog="superstore")
     p.add_argument("command", choices=["migrate", "write-api", "read-api", "compactor", "ingest", "bench-commits",
@@ -141,7 +124,7 @@ def main() -> None:
     g = p.add_argument_group("ingest")
     g.add_argument("--write-url", default=_env("SUPERSTORE_WRITE_URL", "http://localhost:7001"))
     g.add_argument("--read-url", default=_env("SUPERSTORE_READ_URL", "http://localhost:7002"))
-    g.add_argument("--api-key", default=_env("SUPERSTORE_API_KEY", _env("SUPERSTORE_ADMIN_KEY", "dev-admin-key")))
+    g.add_argument("--api-key", default=_env("SUPERSTORE_API_KEY", _env("SUPERSTORE_ADMIN_KEY", "")))
     g.add_argument("--duration", type=float, default=30, help="seconds to send for")
     g.add_argument("--rate", type=float, default=5, help="batches per second, per table")
     g.add_argument("--trade-rows", type=int, default=200, help="rows per trades batch")
@@ -164,7 +147,7 @@ def main() -> None:
     k.add_argument("--from", help="where the backups are")
     k.add_argument("--id", help="which backup; default the newest")
     k.add_argument("--keep", type=int, help="after a backup, delete all but this many of the newest")
-    k.add_argument("--every", type=float, metavar="HOURS", help="keep running, with a backup this often")
+    k.add_argument("--every", type=float, metavar="HOURS", help="keep running, and back up when the newest backup is this old")
     args = p.parse_args()
 
     if args.command in ("backup", "list-backups", "verify-backup", "restore"):
@@ -189,12 +172,10 @@ def main() -> None:
     if args.command == "migrate":
         from .acl import AccessStore
 
+        key = admin_key()
         meta = open_meta()
         meta.migrate()
-        admin_key = _env("SUPERSTORE_ADMIN_KEY", "dev-admin-key")
-        if admin_key == "dev-admin-key":
-            log.warning("using the default admin key; set SUPERSTORE_ADMIN_KEY outside local development")
-        AccessStore(meta).ensure_admin("admin", admin_key)
+        AccessStore(meta).ensure_admin("admin", key)
         meta.close()
         log.info("metadata schema is up to date; admin principal ready")
         return
@@ -243,6 +224,7 @@ def main() -> None:
             with open(args.out, "w") as f:
                 json.dump([pt.row() for pt in points], f, indent=2)
         return
+    metrics.start(args.command)
     if args.command == "compactor":
         from .compactor import Compactor, CompactorConfig
 
@@ -259,7 +241,8 @@ def main() -> None:
         from .read_api import create_app
 
         cache = _env("SUPERSTORE_CACHE_DIR", "./cache")
-        app, port = create_app(meta, blobs, cache, Limits.from_env()), args.port or int(_env("SUPERSTORE_READ_PORT", "7002"))
+        cache_bytes = int(_env("SUPERSTORE_CACHE_BYTES", str(10 << 30)))
+        app, port = create_app(meta, blobs, cache, Limits.from_env(), cache_bytes), args.port or int(_env("SUPERSTORE_READ_PORT", "7002"))
     uvicorn.run(app, host=args.host, port=port, log_level="info")
 
 

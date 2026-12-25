@@ -9,6 +9,8 @@ Work in progress. Full documentation will be added when the project is complete.
 ## Run
 
 ```bash
-docker compose up -d --build
+make up      # the first time, this also creates passwords (.env) and certificates
 ./scripts/demo.sh
 ```
+
+Running it for others, backups, alerts and upgrades: [OPERATIONS.md](OPERATIONS.md).

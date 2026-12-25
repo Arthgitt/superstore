@@ -56,14 +56,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - run: docker compose up -d --build --wait --wait-timeout 180 write-api read-api compactor
-      - run: ./scripts/demo.sh
+      - run: make up
+      - run: make demo
       - run: make backup verify-backup
       - run: make reset restore
-      - run: docker compose up -d --wait --wait-timeout 180 write-api read-api compactor
+      - run: make up
       - name: The demo table is back
         run: |
-          curl -sf --retry 10 --retry-all-errors -H "Authorization: Bearer dev-admin-key" \
+          curl -sf --retry 10 --retry-all-errors -H "Authorization: Bearer $(make -s key)" \
             localhost:7002/v1/tables | grep demo_trades_
       - if: failure()
         run: docker compose logs --tail 200

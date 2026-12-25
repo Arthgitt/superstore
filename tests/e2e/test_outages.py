@@ -18,9 +18,10 @@ from collections import Counter
 from contextlib import contextmanager
 
 import httpx
+import psycopg
 import pytest
 
-from conftest import batch
+from conftest import META_DSN, batch
 
 pytestmark = pytest.mark.skipif(not os.environ.get("SUPERSTORE_CHAOS"),
                                 reason="set SUPERSTORE_CHAOS=1 to let tests stop database containers")
@@ -49,8 +50,10 @@ def wait_healthy(stack, timeout: float = 90) -> None:
     deadline = time.monotonic() + timeout
     while True:
         try:
-            for node in ("roach1", "roach2", "roach3"):
-                compose("exec", "-T", node, "./cockroach", "sql", "--insecure", "-e", "SELECT count(*) FROM superstore.tables")
+            for port in (26257, 26258, 26259):
+                dsn = psycopg.conninfo.make_conninfo(META_DSN, host="localhost", port=port, connect_timeout=3)
+                with psycopg.connect(dsn) as conn:
+                    conn.execute("SELECT count(*) FROM tables")
             stack.blobs.put("health/check", b"ok")
             return
         except Exception:  # noqa: BLE001
