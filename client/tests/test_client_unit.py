@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 import superstore_client.client as client_module
-from superstore_client import (AuthError, BadRequest, NotFound, PermissionDenied, RateLimited, SchemaMismatch, Superstore,
+from superstore_client import (AuthError, BadRequest, Conflict, NotFound, PermissionDenied, RateLimited, SchemaMismatch, Superstore,
                                TableExists, TruncatedResult, Unavailable, VersionExpired)
 
 APPENDED = {"seq": 7, "rows": 1, "duplicate": False, "visible": False}
@@ -193,3 +193,44 @@ def test_writer_keeps_a_failed_batch_and_its_key():
     first, again, rest = (s.body(i) for i in range(3))
     assert first == again and rest["rows"] == [{"i": 2}]
     assert rest["idempotency_key"] != first["idempotency_key"]
+
+
+def test_replace_sends_parts_in_order():
+    s = Server((201, {"replace_id": "r1"}), (200, {}), (200, {}), (200, {"version": 5}))
+    assert s.client().replace("t", ({"n": i} for i in range(5)), version=4, batch_rows=3) == 5
+    assert [(r.method, r.url.path) for r in s.requests] == [
+        ("POST", "/v1/tables/t/replace"), ("PUT", "/v1/tables/t/replace/r1/parts/0"),
+        ("PUT", "/v1/tables/t/replace/r1/parts/1"), ("POST", "/v1/tables/t/replace/r1/commit")]
+    assert s.body(0) == {"version": 4}
+    assert s.body(2) == {"rows": [{"n": 3}, {"n": 4}]}
+    assert s.body(3) == {"parts": 2, "force": False}
+
+
+def test_replace_does_not_commit_what_its_rows_failed_to_deliver():
+    def rows():
+        yield {"n": 1}
+        raise RuntimeError("source broke")
+
+    for bad, error in ((rows(), RuntimeError), ([], ValueError)):
+        s = Server((201, {"replace_id": "r1"}), (200, {}))
+        with pytest.raises(error):
+            s.client().replace("t", bad, batch_rows=1)
+        assert not any("commit" in r.url.path for r in s.requests)
+
+
+def test_steps_that_must_not_run_twice():
+    for call in (lambda db: db.rollback("t", 1), lambda db: db.purge_table("t"),
+                 lambda db: db.add_columns("t", {"x": int})):
+        s = Server(httpx.ReadTimeout("slow"))
+        with pytest.raises(Unavailable):
+            call(s.client())
+        assert len(s.requests) == 1
+
+
+def test_conflicts():
+    s = Server((409, {"detail": "others use it"}))
+    with pytest.raises(Conflict, match="others use it"):
+        s.client().retire_table("t")
+    assert s.requests[0].method == "DELETE"
+    with pytest.raises(TableExists):
+        s.client().create_table("t", {"x": int})

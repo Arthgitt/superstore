@@ -28,7 +28,12 @@ class NotFound(SuperstoreError):
     """No such table or table version."""
 
 
-class TableExists(SuperstoreError):
+class Conflict(SuperstoreError):
+    """The table is not in the state this needs: it got new rows during a
+    replace, others still use it, a column already exists, ..."""
+
+
+class TableExists(Conflict):
     """create_table on a name that is taken."""
 
 
@@ -49,7 +54,7 @@ class RateLimited(SuperstoreError):
     """Still over a rate limit after all retries. Nothing was stored."""
 
 
-_BY_STATUS = {400: BadRequest, 401: AuthError, 403: PermissionDenied, 404: NotFound, 409: TableExists,
+_BY_STATUS = {400: BadRequest, 401: AuthError, 403: PermissionDenied, 404: NotFound, 409: Conflict,
               410: VersionExpired, 413: BadRequest, 422: BadRequest, 429: RateLimited}
 
 

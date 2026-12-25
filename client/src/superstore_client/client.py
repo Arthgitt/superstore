@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import random
@@ -16,7 +17,7 @@ from urllib.parse import quote
 
 import httpx
 
-from .errors import SchemaMismatch, TableExists, Unavailable, from_response
+from .errors import Conflict, SchemaMismatch, TableExists, Unavailable, from_response
 from .result import QueryResult, TruncatedResult
 from .writer import BatchWriter
 
@@ -79,20 +80,52 @@ class Superstore:
             # Repeating a create whose answer got lost would report the table
             # as taken, so without if_not_exists only failures to connect are retried.
             self._call("POST", f"{self._write}/v1/tables", {"name": name, "columns": want}, repeatable=if_not_exists)
-        except TableExists:
+        except Conflict as e:
             if not if_not_exists:
-                raise
+                raise TableExists(str(e), 409) from None
             have = self.table(name)["schema"]["columns"]
             if have != want:
                 raise SchemaMismatch(f"table {name!r} exists with different columns: {_describe(have)}", 409) from None
 
-    def tables(self) -> list[dict[str, Any]]:
-        """The tables you can read."""
-        return self._call("GET", f"{self._read}/v1/tables")["tables"]
+    def add_columns(self, table: str, columns: Mapping[str, str | type], *, if_not_exists: bool = False) -> None:
+        """Add columns to a table you own. Rows from before have NULL there.
+        With if_not_exists, columns the table already has with the same type
+        are left out."""
+        self._call("POST", self._table_url(table, "/columns"),
+                   {"columns": [{"name": c, "type": _type_name(t)} for c, t in columns.items()],
+                    "if_not_exists": if_not_exists}, repeatable=if_not_exists)
+
+    def tables(self, *, retired: bool = False) -> list[dict[str, Any]]:
+        """The tables you can read, or the retired ones you can restore."""
+        return self._call("GET", f"{self._read}/v1/tables{'?retired=true' if retired else ''}")["tables"]
 
     def table(self, name: str) -> dict[str, Any]:
         """One table's schema, owner and current version."""
         return self._call("GET", f"{self._read}/v1/tables/{quote(name, safe='')}")["table"]
+
+    def writers(self, table: str, days: int = 30) -> dict[str, Any]:
+        """Who appended to a table you own ("writers"), and everything else
+        that was done to it ("events")."""
+        return self._call("GET", f"{self._read}/v1/tables/{quote(table, safe='')}/writers?days={int(days)}")
+
+    def readers(self, table: str, days: int = 30) -> dict[str, Any]:
+        """Who reads a table you own, and which of its columns."""
+        return self._call("GET", f"{self._read}/v1/tables/{quote(table, safe='')}/readers?days={int(days)}")
+
+    def retire_table(self, table: str, *, force: bool = False) -> None:
+        """Take a table you own out of use. Nobody can read or write it any
+        more, but restore_table brings it back until the server deletes it,
+        by default after 7 days. Raises Conflict if others used it in the
+        last 30 days, unless force is set."""
+        self._call("DELETE", self._table_url(table, "?force=true" if force else ""))
+
+    def restore_table(self, table: str) -> None:
+        """Bring a retired table back as it was."""
+        self._call("POST", self._table_url(table, "/restore"))
+
+    def purge_table(self, table: str) -> None:
+        """Delete a retired table for good now. There is no way back."""
+        self._call("POST", self._table_url(table, "/purge"), repeatable=False)
 
     # ---- writing ----------------------------------------------------------
 
@@ -119,6 +152,43 @@ class Superstore:
         d = self._call("POST", f"{self._write}/v1/tables/{quote(table, safe='')}/append", body,
                        timeout=self._timeout + wait)
         return AppendResult(d["seq"], d["rows"], d["duplicate"], d["visible"])
+
+    def replace(self, table: str, rows: Iterable[Mapping[str, Any]], *, version: int | None = None,
+                force: bool = False, allow_empty: bool = False, batch_rows: int = 20_000) -> int:
+        """Replace everything in a table you own. Returns the new version.
+
+        Queries see all of the old rows until the end and only the new ones
+        after it, never a mix. If anything fails, the table stays as it was.
+        rows can be a generator: it is sent in parts of batch_rows.
+
+        If someone appends to the table meanwhile, Conflict is raised, unless
+        force says to discard their rows. If you made the new rows from a
+        query, pass the version it read as version, to include everything
+        since then in that check.
+
+        The old rows stay readable at their version for some days (7 by
+        default), and rollback brings them back.
+        """
+        if batch_rows < 1:
+            raise ValueError("batch_rows must be at least 1")
+        url = self._table_url(table, "/replace")
+        # First of all, so that appends count from before the rows are made.
+        replace_id = self._call("POST", url, {"version": version})["replace_id"]
+        rows, parts = iter(rows), 0
+        while True:
+            part = [dict(r) for r in itertools.islice(rows, batch_rows)]
+            if not part and not parts and not allow_empty:
+                raise ValueError("replace got no rows; pass allow_empty=True to empty the table")
+            if not part:
+                break
+            self._call("PUT", f"{url}/{replace_id}/parts/{parts}", {"rows": part})
+            parts += 1
+        return self._call("POST", f"{url}/{replace_id}/commit", {"parts": parts, "force": force})["version"]
+
+    def rollback(self, table: str, version: int) -> int:
+        """Give a table you own the rows it had at an older version, for
+        example after a wrong replace. Returns the new version."""
+        return self._call("POST", self._table_url(table, "/rollback"), {"version": version}, repeatable=False)["version"]
 
     def writer(self, table: str, batch_rows: int = 1000) -> BatchWriter:
         """A BatchWriter, for rows that come one at a time:
@@ -161,6 +231,9 @@ class Superstore:
         return res
 
     # ---- transport --------------------------------------------------------
+
+    def _table_url(self, table: str, rest: str) -> str:
+        return f"{self._write}/v1/tables/{quote(table, safe='')}{rest}"
 
     def _call(self, method: str, url: str, body: dict | None = None, *, repeatable: bool = True,
               timeout: float | None = None) -> Any:

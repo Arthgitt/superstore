@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 class BatchWriter:
     """Buffers rows and appends them batch by batch.
 
-    Every append becomes a file and a commit, so one append per row is slow.
+    Every append is a request and a commit, so one append per row is slow.
     The writer sends a batch when it holds batch_rows rows, on flush(), and
     when its `with` block ends. Rows still in the buffer are lost if the
     process dies. Safe to share between threads.

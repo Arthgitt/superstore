@@ -39,7 +39,7 @@ Failed requests are retried, and every batch carries an idempotency key, so a re
 db.append("runs", rows, idempotency_key="import-2026-12-23")
 ```
 
-Every append is a file and a commit, so do not append rows one by one. Use a writer:
+Every append is a request and a commit, so do not append rows one by one. Use a writer:
 
 ```python
 with db.writer("runs", batch_rows=1000) as w:
@@ -50,6 +50,37 @@ with db.writer("runs", batch_rows=1000) as w:
 It sends a batch when it is full, on `w.flush()` and at the end of the `with` block. Rows still in its buffer are lost if the process dies.
 
 Column types are `int`, `float`, `str`, `bool` and `datetime`. Datetimes need a time zone and come back in UTC. NaN and infinity are not accepted; use `None`.
+
+## Changing tables
+
+These need the table's owner or an admin.
+
+```python
+db.add_columns("runs", {"cost": float})      # NULL in all rows from before
+
+before = db.table("runs")["current_version"]
+db.replace("runs", new_rows)                 # any iterable, also a generator
+db.rollback("runs", before)                  # brings the old rows back
+```
+
+`replace` swaps the whole content at once: queries see all old rows or all new ones, and if it fails the table stays as it was. If others append meanwhile, it raises `Conflict` instead of dropping their rows; `force=True` drops them. When the new rows come from a query, pass the version that it read, so that appends since then count too:
+
+```python
+res = db.query("SELECT agent, max(score) AS score FROM runs GROUP BY agent")
+db.replace("runs", res, version=res.versions["runs"])
+```
+
+The old rows stay readable at their version for 7 days, and can be rolled back to for as long.
+
+```python
+db.writers("runs")          # who appends to it, and every change made to it
+db.readers("runs")          # who reads it, and which columns nobody reads
+db.retire_table("runs")     # hides it; Conflict if others used it in the last 30 days
+db.restore_table("runs")    # brings it back
+db.purge_table("runs")      # deletes a retired table for good right away
+```
+
+A retired table is deleted by itself after 7 days. `db.tables(retired=True)` lists the ones you can still restore.
 
 ## Querying
 
@@ -76,4 +107,4 @@ One answer holds at most 10,000 rows. If a result had to be cut, you get a `Trun
 
 ## Errors
 
-All are subclasses of `SuperstoreError`: `BadRequest`, `AuthError`, `PermissionDenied`, `NotFound`, `TableExists`, `SchemaMismatch`, `VersionExpired`, `RateLimited` (too many requests, also after waiting and retrying) and `Unavailable` (no answer after all retries).
+All are subclasses of `SuperstoreError`: `BadRequest`, `AuthError`, `PermissionDenied`, `NotFound`, `Conflict` (the table is not in the state the call needs), `TableExists` and `SchemaMismatch` (both are a `Conflict`), `VersionExpired`, `RateLimited` (too many requests, also after waiting and retrying) and `Unavailable` (no answer after all retries).

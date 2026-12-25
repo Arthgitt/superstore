@@ -45,6 +45,21 @@ jpost "$R/v1/query" -d "{\"sql\":\"SELECT sym, sum(qty) AS qty FROM $T GROUP BY 
 say "Version history"
 jget "$R/v1/tables/$T"
 
+say "Add a column; the rows from before have NULL there"
+jpost "$W/v1/tables/$T/columns" -d '{"columns":[{"name":"venue","type":"string"}]}'
+jpost "$R/v1/query" -d "{\"sql\":\"SELECT sym, qty, venue FROM $T ORDER BY ts\"}"
+
+say "Replace the whole table in one step: begin, send the parts, commit"
+ID=$(jpost "$W/v1/tables/$T/replace" -d '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["replace_id"])')
+jpost "$W/v1/tables/$T/replace/$ID/parts/0" -XPUT -d '{"rows":[
+  {"ts":"2026-12-12T14:30:00Z","sym":"NVDA","px":180.00,"qty":40,"venue":"XNAS"}]}'
+jpost "$W/v1/tables/$T/replace/$ID/commit" -d '{"parts":1}'
+jpost "$R/v1/query" -d "{\"sql\":\"SELECT * FROM $T\"}"
+
+say "...and take it back; the old rows are kept for 7 days"
+jpost "$W/v1/tables/$T/rollback" -d "{\"version\":$V1}"
+jpost "$R/v1/query" -d "{\"sql\":\"SELECT * FROM $T ORDER BY ts\"}"
+
 say "Direct file access is refused"
 jpost_any "$R/v1/query" -d "{\"sql\":\"SELECT * FROM read_parquet('/etc/passwd')\"}"
 echo
@@ -70,3 +85,9 @@ KEY=$ANALYST_KEY jpost_any "$W/v1/tables/$T/append" -d '{"rows":[{"sym":"X","qty
 sleep 1   # usage events are written in the background, in batches
 say "Who reads this table? (owner or admin)"
 jget "$R/v1/tables/$T/readers"
+
+say "Who writes to it, and what else was done to it?"
+jget "$R/v1/tables/$T/writers"
+
+say "Someone else reads it, so it is not retired by accident"
+curl -s -H "Authorization: Bearer $KEY" -XDELETE "$W/v1/tables/$T"; echo
