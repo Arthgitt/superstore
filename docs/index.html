@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>Superstore demo</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="A small columnar data warehouse in Python. Race two ways of committing writes, kill the compactor mid-merge, and run SQL on Parquet files in your browser.">
+<meta name="description" content="A small columnar data warehouse in Python. Race two ways of committing writes, kill the compactor mid-merge, switch off database nodes, and run SQL on Parquet files in your browser.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23d5191c'/%3E%3Cpath d='M6 9h5v14H6zM14 14h5v9h-5zM22 6h4v17h-4z' fill='%23ffd21c'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Sometype+Mono:wght@400;600&display=swap">
@@ -15,13 +15,13 @@
 <header class="band hero">
   <nav>
     <a class="logo" href="#top" id="top">Superstore</a>
-    <span><a href="#race">Race</a><a href="#crash">Crash</a><a href="#sql">SQL</a><a href="https://github.com/Arthgitt/superstore">Code</a></span>
+    <span><a href="#race">Race</a><a href="#crash">Crash</a><a href="#outage">Outage</a><a href="#sql">SQL</a><a href="https://github.com/Arthgitt/superstore">Code</a></span>
   </nav>
   <div class="split">
     <div class="pitch">
       <h1>I built a small data warehouse, then made its commits 3.3x faster.</h1>
       <p>Many programs write to it at once, a worker crash never loses a row, and anyone can query it with SQL. It is written in Python on CockroachDB, Parquet and DuckDB.</p>
-      <p class="go"><a class="btn" href="#race">Try the three demos</a><a class="btn plain" href="https://github.com/Arthgitt/superstore">Read the code</a></p>
+      <p class="go"><a class="btn" href="#race">Try the four demos</a><a class="btn plain" href="https://github.com/Arthgitt/superstore">Read the code</a></p>
     </div>
     <div class="shelf">
       <svg id="shelf" viewBox="0 0 600 330" role="img" aria-label="A shop shelf stocked with boxes, one stack for each column of a trades table"></svg>
@@ -79,6 +79,25 @@
     <p id="why" aria-live="polite"></p>
   </div>
   <p class="note">This is a simulation of the real steps. The project's own tests do it for real: they stop the compactor at set points in its work, then kill it at least 10 times at random while 300 batches are written, and check that every batch appears exactly once.</p>
+</section>
+
+<section class="band night" id="outage">
+  <div class="head">
+    <h2>Now switch off a whole database node</h2>
+    <p>Three database nodes each keep a copy of every write. A write is confirmed once two of them have it, so any one can die. Switch one off while writes keep coming. Then try two.</p>
+  </div>
+  <div class="floor" id="nodes"></div>
+  <div class="panel light">
+    <div class="feed"><p id="feedText"></p><button class="btn plain" id="feedPause">Pause</button></div>
+    <dl>
+      <div><dt>Writes confirmed</dt><dd id="oConfirmed">0</dd></div>
+      <div><dt>Confirmed writes lost</dt><dd id="oLost">0</dd></div>
+      <div><dt>Nodes running</dt><dd id="oUp">3</dd></div>
+      <div><dt>Outages so far</dt><dd id="oOut">0</dd></div>
+    </dl>
+    <p id="oWhy" aria-live="polite"></p>
+  </div>
+  <p class="note">This is a simulation, and its pauses are shortened. The project's own tests do it for real: they kill each node in turn while eight writers are busy. No write failed, every one was stored exactly once, and the longest any write waited in the latest run was 11.5 seconds. With two nodes gone, writes get an error until a second node is back.</p>
 </section>
 
 <section class="band" id="sql">

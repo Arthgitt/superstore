@@ -193,6 +193,100 @@ const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
   load(); render();
 }
 
+/* The outage. Three nodes, each with its own list of writes. The leader takes
+   a write first, the others copy it, and it counts as confirmed once two have
+   it. When the leader goes, the running node with the longest list takes over,
+   which is why it always has every confirmed write. */
+{
+  const TICK = 300, WRITE = 3, PICK = 10, SLOTS = 8;       // WRITE and PICK are in ticks
+  const nodes = [1, 2, 3].map((n) => ({ n, on: true, has: 0 }));   // has: writes 1..has are on its disk
+  let leader = nodes[0], confirmed = 0, tick = 0, picking = 0, outages = 0, refused = false;
+  let playing = !calm, seen = false, timer, said = "";
+  const up = () => nodes.filter((x) => x.on);
+
+  $("nodes").innerHTML = nodes.map(({ n }) => `<div class="zone node" id="node${n}"><header><h3>Node ${n}</h3><b>Leader</b></header><p class="state"></p><ol>${"<li></li>".repeat(SLOTS)}</ol><button class="btn"></button></div>`).join("");
+  for (const x of nodes) {
+    x.el = $("node" + x.n);
+    x.shown = 0;
+    x.el.querySelector("button").addEventListener("click", () => flip(x));
+  }
+
+  function confirm() {
+    const second = up().map((x) => x.has).sort((a, b) => b - a)[1];
+    confirmed = Math.max(confirmed, second);
+  }
+  function step() {
+    tick++;
+    if (up().length < 2) return;
+    if (picking) {
+      if (--picking) return;
+      leader = up().reduce((a, b) => (b.has > a.has ? b : a));
+      said = `Node ${leader.n} took over. It already had every confirmed write, so nothing was lost, and writes carry on.`;
+    }
+    const followers = up().filter((x) => x !== leader);
+    followers.forEach((x, i) => {
+      const behind = leader.has - x.has;
+      if (behind > 1) x.has += Math.min(behind, 2);          // catching up
+      else if (behind && (tick + i) % 2) x.has++;
+    });
+    if (tick % WRITE === 0 && leader.has === confirmed) leader.has++;
+    confirm();
+  }
+  function flip(x) {
+    x.on = !x.on;
+    const n = up().length;
+    if (!x.on) {
+      if (n === 2) {
+        outages++;
+        if (x === leader) { picking = PICK; said = `Node ${x.n} was in charge of this table. Writes wait while the other two choose a new leader.`; }
+        else said = `Node ${x.n} is off, but the other two are still a majority. Writes carry on.`;
+      } else said = "One node can't be sure it has the latest writes, so nothing new is confirmed. Writers get an error instead of a false promise. Switch a node back on.";
+      if (n === 0) said = "Everything is off. Confirmed writes are still on the disks. Switch two nodes back on.";
+    } else if (n === 1) said = "One node is back, but it takes two to confirm a write.";
+    else if (n === 2) { picking = PICK; said = "Two nodes are a majority again. They choose a leader, and then writes continue."; }
+    else said = `Node ${x.n} is back. It copies the writes it missed from the leader.`;
+    if (!playing) toggle();
+    render();
+  }
+
+  function render() {
+    const n = up().length, top = Math.max(...nodes.map((x) => x.has)), first = Math.max(1, top - SLOTS + 1);
+    for (const x of nodes) {
+      const lead = x === leader && x.on && !picking && n > 1, behind = top - x.has;
+      x.el.classList.toggle("off", !x.on);
+      x.el.querySelector("b").hidden = !lead;
+      x.el.querySelector(".state").textContent = !x.on ? (behind > 1 ? `Off, ${behind} writes behind` : "Off") : n < 2 ? "Waiting for another node" : picking ? "Choosing a leader" : behind > 1 ? `Catching up, ${behind} to go` : "Running";
+      [...x.el.querySelectorAll("li")].forEach((li, i) => {
+        const w = first + i, have = w <= x.has;
+        li.textContent = have ? w : "";
+        li.className = !have ? "none" : (w > confirmed ? "wait" : "") + (w > x.shown ? " new" : "");
+      });
+      x.shown = x.has;
+      const b = x.el.querySelector("button");
+      b.textContent = `Switch node ${x.n} ${x.on ? "off" : "on"}`;
+    }
+    $("oConfirmed").textContent = fmt(confirmed);
+    $("oLost").textContent = Math.max(0, confirmed - top);
+    $("oUp").textContent = n;
+    $("oOut").textContent = outages;
+    $("feedText").textContent = !playing ? "Writes paused" : n < 2 ? "Writes refused" : picking ? "Writes waiting" : "Writes arriving";
+    $("feedPause").textContent = playing ? "Pause" : "Play";
+    if ($("oWhy").textContent !== said) $("oWhy").textContent = said;
+  }
+  function run() {
+    clearInterval(timer);
+    if (playing && seen) timer = setInterval(() => { step(); render(); }, TICK);
+  }
+  function toggle() { playing = !playing; run(); render(); }
+  $("feedPause").addEventListener("click", toggle);
+  new IntersectionObserver(([e]) => { seen = e.isIntersecting; run(); }).observe($("nodes"));
+
+  for (const x of nodes) x.has = x.shown = 6;
+  confirmed = 6;
+  said = "All three nodes have the same writes. A dashed box is a write that only one node has so far, so it isn't confirmed yet.";
+  render();
+}
+
 /* SQL. The first receipt is a saved result of the same engine, so the page
    has something to show before anything is downloaded. */
 {
