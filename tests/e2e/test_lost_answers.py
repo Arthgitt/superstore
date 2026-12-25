@@ -71,6 +71,23 @@ def test_every_write_survives_a_lost_answer(stack, lossy):
     with pytest.raises(AlreadyExists):
         access.create_principal(name)
 
+    # Changes to the table are made once, and logged once.
+    assert len(lossy.add_columns(table, [Column("x", "int64")]).schema.columns) == 2
+    with pytest.raises(AlreadyExists):
+        lossy.add_columns(table, [Column("n", "int64")])
+    upload = lossy.begin_replace(table)
+    assert lossy.add_part(table.id, upload, 0, new_file())
+    assert lossy.commit_replace(table, upload, 1) == 3
+    access.grant(table, name, "read", "admin")
+    assert access.revoke(table, name, "read")
+    lossy.retire(table)
+    lossy.restore_table(table)
+    lossy.retire(table)
+    lossy.start_purge(table.id)
+    lossy.purge_retired(3600)
+    assert [e["action"] for e in stack.meta.events(table.id)][::-1] == [
+        "create", "add_columns", "replace", "grant", "revoke", "retire", "restore", "retire", "purge"]
+
 
 def test_a_statement_that_hangs_is_cut_off(stack):
     db = Database(META_DSN, op_timeout=0.5, retry_for=2)

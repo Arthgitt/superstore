@@ -229,7 +229,10 @@ def _main() -> None:
         from .compactor import Compactor, CompactorConfig
 
         cfg = CompactorConfig(min_small_files=int(_env("SUPERSTORE_MIN_SMALL_FILES", "8")),
-                              gc_grace_seconds=float(_env("SUPERSTORE_GC_GRACE_SECONDS", "600")))
+                              gc_grace_seconds=float(_env("SUPERSTORE_GC_GRACE_SECONDS", "600")),
+                              publish_rate=float(_env("SUPERSTORE_PUBLISH_RATE", "5")),
+                              replaced_keep_seconds=86400 * float(_env("SUPERSTORE_REPLACED_KEEP_DAYS", "7")),
+                              retired_keep_seconds=86400 * float(_env("SUPERSTORE_RETIRED_KEEP_DAYS", "7")))
         Compactor(meta, blobs, cfg).run_forever(interval=float(_env("SUPERSTORE_COMPACT_INTERVAL", "0.05")))
         return
     if args.command == "write-api":

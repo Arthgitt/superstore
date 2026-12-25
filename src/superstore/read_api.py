@@ -12,6 +12,7 @@ by the caller, and every query is logged with the columns it read.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 import time
 from datetime import date, datetime
@@ -28,7 +29,7 @@ from . import metrics
 from .acl import AccessStore, Principal, auth_dependency
 from .blob import BlobStore
 from .cache import FileCache, Lease
-from .errors import answer_503_when_unavailable
+from .errors import add_error_handlers
 from .limits import BodyLimit, Limits, QuerySlots, query_deadline
 from .lineage import Lineage
 from .meta import MetaStore, NoSuchVersion, NotFound, Table, VersionExpired
@@ -91,6 +92,22 @@ class Gateway:
         ):
             self.db.execute(stmt)
 
+    def _scan(self, conn: duckdb.DuckDBPyConnection, table: Table, paths: list[str]) -> str:
+        """The SELECT that reads a table from its files."""
+        if not table.schema.evolved:
+            return f"SELECT * FROM read_parquet([{', '.join(_sql_str(p) for p in paths)}])"
+        # Files from before a column was added do not have it. An empty file
+        # that has all columns gives the missing ones their type.
+        cols = table.schema.columns
+        full = os.path.join(self.lineage.dir, f"full{table.id}_{len(cols)}.parquet")
+        if not os.path.exists(full):
+            tmp = f"{full}.{uuid.uuid4().hex}.tmp"
+            conn.execute(f"COPY ({table.schema.select_empty()}) TO {_sql_str(tmp)} (FORMAT parquet)")
+            os.replace(tmp, full)
+        files = ", ".join(_sql_str(p) for p in [full, *paths])
+        names = ", ".join(f'"{c.name}"' for c in cols)
+        return f"SELECT {names} FROM read_parquet([{files}], union_by_name = true)"
+
     def query(self, req: QueryIn, who: Principal) -> dict[str, Any]:
         # The lease keeps the files this query reads in the cache until it is done.
         with self.slots.slot(), metrics.QUERIES.track_inprogress(), self.cache.lease() as files_in_use:
@@ -120,8 +137,8 @@ class Gateway:
             for name in names:
                 try:
                     tables.append(self.meta.get_table(name))
-                except NotFound:
-                    raise HTTPException(404, f"table {name!r} not found") from None
+                except NotFound as e:
+                    raise HTTPException(404, str(e)) from None
 
             # Access control: every table must be readable, or nothing runs.
             privs = self.access.privileges(who, [t.id for t in tables])
@@ -131,16 +148,12 @@ class Gateway:
                                    for t in denied])
                 raise HTTPException(403, f"{who.name} does not have read on table {denied[0].name!r}")
 
-            try:
-                columns_read = self.lineage.columns_read(conn, req.sql, tables, req.params) if tables else {}
-            except duckdb.Error as e:  # e.g. a column that does not exist: the user's error
-                raise HTTPException(400, str(e)) from None
-
             resolved: dict[str, int] = {}
-            for table in tables:
+            snapshots = []
+            for i, table in enumerate(tables):
                 version = pins.get(table.name, table.current_version)
                 try:
-                    files = self.meta.snapshot(table.id, version)
+                    snapshots.append(self.meta.snapshot(table.id, version))
                 except VersionExpired:
                     raise HTTPException(
                         410, f"version {version} of table {table.name!r} is older than the retention period "
@@ -149,16 +162,25 @@ class Gateway:
                     raise HTTPException(
                         404, f"table {table.name!r} has no version {version} (latest is {table.current_version})"
                     ) from None
+                # A version keeps the columns it had.
+                tables[i] = dataclasses.replace(table, schema=table.schema.at(version))
+                resolved[table.name] = version
+
+            try:
+                columns_read = self.lineage.columns_read(conn, req.sql, tables, req.params) if tables else {}
+            except duckdb.Error as e:  # e.g. a column that does not exist: the user's error
+                raise HTTPException(400, str(e)) from None
+
+            for table, files in zip(tables, snapshots):
                 if files:
                     try:
                         paths = files_in_use.fetch(files)
                     except Exception as e:  # noqa: BLE001
                         raise HTTPException(502, f"fetching data files: {e}") from None
-                    body = f"SELECT * FROM read_parquet([{', '.join(_sql_str(p) for p in paths)}])"
+                    body = self._scan(conn, table, paths)
                 else:
                     body = table.schema.select_empty()
-                conn.execute(f"CREATE OR REPLACE TEMP VIEW {table.name} AS {body}")
-                resolved[table.name] = version
+                conn.execute(f'CREATE OR REPLACE TEMP VIEW "{table.name}" AS {body}')
 
             try:
                 with query_deadline(conn, self.limits.query_seconds):
@@ -204,7 +226,7 @@ def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str, limits: Limits
     app = FastAPI(title="Superstore-lite read gateway", lifespan=lifespan)
     app.add_middleware(BodyLimit, max_bytes=limits.max_query_bytes)
     app.add_middleware(metrics.HttpMetrics, name="read-api")
-    answer_503_when_unavailable(app)
+    add_error_handlers(app)
     app.state.gateway = gw
     app.state.usage = usage
 
@@ -225,8 +247,12 @@ def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str, limits: Limits
         return {"name": who.name, "is_admin": who.is_admin}
 
     @app.get("/v1/tables")
-    def list_tables(who: Principal = Depends(current)) -> dict:
-        """Tables the caller can read."""
+    def list_tables(retired: bool = False, who: Principal = Depends(current)) -> dict:
+        """Tables the caller can read. With retired=true, retired tables the
+        caller can restore."""
+        if retired:
+            return {"tables": [t.to_dict() for t in meta.list_tables(retired=True)
+                               if who.is_admin or t.owner == who.name]}
         allowed = access.readable_table_ids(who)
         return {"tables": [t.to_dict() for t in meta.list_tables() if allowed is None or t.id in allowed]}
 
@@ -242,7 +268,7 @@ def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str, limits: Limits
         if not valid_ident(name):
             raise HTTPException(400, f"invalid table name {name!r}")
         pins = {name: version} if version is not None else None
-        return gw.query(QueryIn(sql=f"SELECT * FROM {name}", versions=pins, max_rows=limit), who)
+        return gw.query(QueryIn(sql=f'SELECT * FROM "{name}"', versions=pins, max_rows=limit), who)
 
     @app.post("/v1/query")
     def query(req: QueryIn, who: Principal = Depends(current)) -> dict:
@@ -258,6 +284,15 @@ def create_app(meta: MetaStore, blobs: BlobStore, cache_dir: str, limits: Limits
             raise HTTPException(404, str(e)) from None
         access.require_owner(who, t)
         return readers_report(meta, t, days)
+
+    @app.get("/v1/tables/{name}/writers")
+    def writers(name: str, days: int = Query(30, ge=1, le=3650), who: Principal = Depends(current)) -> dict:
+        """Who appends to this table, and everything else that was done to it.
+        For the table's owner and admins, also once it is retired."""
+        t = meta.get_table(name, retired=True)
+        access.require_owner(who, t)
+        return {"table": t.name, "window_days": days, "writers": meta.writers(t.id, days),
+                "events": meta.events(t.id)}
 
     @app.get("/v1/usage")
     def usage_log(principal: str | None = None, table: str | None = None,

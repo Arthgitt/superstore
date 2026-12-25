@@ -4,6 +4,7 @@ touched. See conftest.py."""
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -21,7 +22,7 @@ from superstore.backup import BackupError, DirTarget, S3Target
 from superstore.blob import BlobStore
 from superstore.config import s3_config
 from superstore.compactor import Compactor, CompactorConfig
-from superstore.meta import DataFile, MetaStore, VersionExpired
+from superstore.meta import DataFile, MetaStore, VersionExpired, inline_file
 from superstore.schema import Column, Schema
 
 SCHEMA = Schema((Column("ts", "timestamp"), Column("batch", "string"), Column("n", "int64")))
@@ -150,6 +151,65 @@ def test_restore_after_losing_everything(make, target):
     b.compactor().run_once()
     assert len(b.rows("trades")) == 15 + 3 + 3
     assert b.compactor(gc_grace_seconds=0).collect_garbage() == 2  # only what was staged after the restore
+
+
+def test_changed_and_retired_tables_are_kept(make, tmp_path):
+    """Small batches that are only in the metadata, added columns, replaced
+    content, retired tables and the write log. Deleted tables are left out."""
+    a, target = make(), DirTarget(str(tmp_path))
+    AccessStore(a.meta).create_principal("ana")
+    t = a.meta.create_table("t", SCHEMA, owner="ana")
+    a.append(t.id, "old")
+    a.compactor().compact_table(t.id)
+    t = a.meta.add_columns(t, [Column("extra", "string")], "ana")
+    upload = a.meta.begin_replace(t)
+    data = parquet_writer.encode(t.schema.to_arrow([{"batch": "new", "n": 1, "extra": "x"}]))
+    a.blobs.put(f"tables/{t.id}/data/part", data)
+    a.meta.add_part(t.id, upload, 0, DataFile(f"tables/{t.id}/data/part", 1, len(data)))
+    a.meta.commit_replace(t, upload, 1, "ana")
+    a.meta.stage_append(t.id, "small", inline_file(data, 1, "feed"))
+    gone = a.meta.create_table("gone", SCHEMA)
+    a.append(gone.id, "x")
+    a.meta.retire(gone)
+    a.meta.start_purge(gone.id)
+    old = a.meta.create_table("old", SCHEMA)
+    a.append(old.id, "y")
+    a.meta.retire(old, "ana")
+
+    made = backup.create_backup(a.meta, a.blobs, target)
+    assert (made["tables"], made["rows"], made["files"]) == (2, 5, 2)
+    b = make()
+    backup.restore_backup(b.meta, b.blobs, target)
+    assert [x.name for x in b.meta.list_tables()] == ["t"]
+    assert [(x.name, x.retired_by) for x in b.meta.list_tables(retired=True)] == [("old", "ana")]
+    assert b.compactor().compact_table(t.id) == 4
+    assert [r[1:] for r in b.rows("t")] == [("new", 1, "x")] * 2
+    assert [w["principal"] for w in b.meta.writers(t.id)] == ["feed", None]
+    assert [e["action"] for e in b.meta.events(t.id)] == ["replace", "add_columns", "create"]
+    with pytest.raises(VersionExpired):
+        b.rows("t", 1)
+    assert b.meta.last_restore()
+    # Retired long ago, but only just restored: not deleted yet.
+    b.meta.run_tx(lambda cur: cur.execute("UPDATE tables SET retired_at = now() - INTERVAL '30 days' WHERE name = 'old'"))
+    assert b.meta.purge_retired(86400) == 0
+    b.meta.run_tx(lambda cur: cur.execute("UPDATE last_restore SET at = now() - INTERVAL '2 days'"))
+    assert b.meta.purge_retired(86400) == 1
+
+
+def test_restore_of_a_backup_without_newer_metadata_tables(make, tmp_path):
+    """As made by a version that did not have them yet."""
+    a, target = make(), DirTarget(str(tmp_path))
+    t = a.meta.create_table("t", SCHEMA)
+    a.append(t.id, "k")
+    made = backup.create_backup(a.meta, a.blobs, target)
+    path = tmp_path / "backups" / made["id"] / "manifest.json"
+    manifest = json.loads(path.read_text())
+    del manifest["metadata"]["table_events"]
+    path.write_text(json.dumps(manifest))
+    b = make()
+    backup.restore_backup(b.meta, b.blobs, target)
+    b.compactor().compact_table(t.id)
+    assert len(b.rows("t")) == 3
 
 
 def test_backup_while_everything_is_moving(make, tmp_path):

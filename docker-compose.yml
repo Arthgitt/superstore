@@ -91,6 +91,12 @@ services:
     restart: unless-stopped
     depends_on:
       certs: { condition: service_completed_successfully }
+    # It needs some seconds after a start before it can read or store files.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9333/dir/assign | grep -q fid"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
     ports: ["127.0.0.1:8333:8333"]
     volumes: ["s3data:/data", "./certs/s3:/certs:ro"]
 

@@ -44,14 +44,15 @@ import psycopg
 from botocore.exceptions import ClientError
 
 from .blob import BlobStore
-from .meta import MetaStore
+from .meta import INLINE, MetaStore
 
 log = logging.getLogger("superstore.backup")
 
 FORMAT = 1
 
 # In the order that foreign keys need on restore.
-TABLES = ("tables", "table_versions", "data_files", "staged_batches", "principals", "grants", "read_log")
+TABLES = ("tables", "table_versions", "data_files", "staged_batches", "principals", "grants", "read_log",
+          "table_events")
 
 LEASE_SECONDS = 60
 INSERT_ROWS = 500
@@ -255,6 +256,8 @@ def _plain(v: Any) -> Any:
         return str(v)
     if isinstance(v, dict):  # JSONB
         return json.dumps(v)
+    if isinstance(v, bytes):
+        return "\\x" + v.hex()
     return v
 
 
@@ -342,10 +345,16 @@ def _read_metadata(meta: MetaStore) -> tuple[str, dict[str, _Lines], dict[str, l
             cur.execute("SELECT now() AS at")
             as_of = cur.fetchone()["at"].astimezone(timezone.utc).isoformat()
             visible: dict[int, int] = {}
+            deleted: set[int] = set()
             for table in TABLES:
                 cols = columns[table] = _columns(cur, table)
                 out = lines[table] = _Lines()
                 for r in cur.stream(f"SELECT {', '.join(c for c, _ in cols)} FROM {table}"):
+                    if table == "tables" and r["purging"]:
+                        deleted.add(r["id"])
+                        continue
+                    if table not in ("read_log", "table_events") and r.get("table_id") in deleted:
+                        continue
                     if table == "tables":
                         visible[r["id"]] = r["visible_seq"]
                     elif table == "data_files":
@@ -356,7 +365,8 @@ def _read_metadata(meta: MetaStore) -> tuple[str, dict[str, _Lines], dict[str, l
                             r["purged_at"] = as_of  # not in this backup
                     elif table == "staged_batches":
                         if r["seq"] > visible[r["table_id"]]:
-                            files[r["file_key"]] = r["size_bytes"]
+                            if not r["file_key"].startswith(INLINE):
+                                files[r["file_key"]] = r["size_bytes"]
                             rows += r["row_count"]
                         elif r["compacted_in"] and r["staging_purged_at"] is None:
                             r["staging_purged_at"] = as_of
@@ -426,7 +436,7 @@ def due_in(meta: MetaStore, target: Target, every: float) -> float:
     there is, so restarts do not add backups that push older ones out. And an
     empty warehouse is never due: after a loss, backups of nothing must not
     replace the ones to restore from."""
-    if not meta.list_tables():
+    if not meta.list_tables() and not meta.list_tables(retired=True):
         return 60
     newest = _manifests(target)[-1:]
     if not newest:
@@ -536,11 +546,13 @@ def restore_backup(meta: MetaStore, blobs: BlobStore, target: Target, backup_id:
                 return
         refuse_unless_empty(cur)
         for table in TABLES:
+            if table not in m["metadata"]:  # from before there was such a table
+                continue
             cols = m["metadata"][table]["columns"]
             missing = {c for c, _ in cols} - {c for c, _ in _columns(cur, table)}
             if missing:
                 raise BackupError(f"the backup has columns this version does not know: {table}.{sorted(missing)[0]}")
-            conflict = " ON CONFLICT DO NOTHING" if table in ("principals", "read_log") else ""
+            conflict = " ON CONFLICT DO NOTHING" if table in ("principals", "read_log", "table_events") else ""
             one = "(" + ", ".join(f"%s::{t}" for _, t in cols) + ")"
             batch: list[list[Any]] = []
 
@@ -555,6 +567,7 @@ def restore_backup(meta: MetaStore, blobs: BlobStore, target: Target, backup_id:
                     insert()
             if batch:
                 insert()
+        cur.execute("UPSERT INTO last_restore (id, at) VALUES (1, now())")
 
     meta.run_tx(load, op_timeout=1800)
     meta.run_tx(lambda cur: cur.execute(

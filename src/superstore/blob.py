@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime
 
 import boto3
 from botocore.config import Config as BotoConfig
@@ -40,7 +42,10 @@ class BlobStore:
         try:
             self.s3.head_bucket(Bucket=self.bucket)
         except ClientError:
-            self.s3.create_bucket(Bucket=self.bucket)
+            try:
+                self.s3.create_bucket(Bucket=self.bucket)
+            except self.s3.exceptions.BucketAlreadyOwnedByYou:
+                pass  # another service that is starting was faster
 
     def put(self, key: str, data: bytes) -> None:
         """Keys are never reused, so a file never changes once written."""
@@ -66,6 +71,15 @@ class BlobStore:
             except FileNotFoundError:
                 pass
             raise
+
+    def copy(self, key: str, to: str) -> None:
+        self.s3.copy_object(Bucket=self.bucket, Key=to, CopySource={"Bucket": self.bucket, "Key": key})
+
+    def list(self, prefix: str) -> Iterator[tuple[str, datetime]]:
+        """All keys under a prefix, in order, and when each was written."""
+        for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix):
+            for o in page.get("Contents", []):
+                yield o["Key"], o["LastModified"]
 
     def delete(self, key: str) -> None:
         """Deleting a key that is already gone is not an error, so a garbage

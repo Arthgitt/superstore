@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from fastapi import Header, HTTPException, Request
 
 from .limits import RateLimiter, too_many
-from .meta import AlreadyExists, MetaStore, Table
+from .meta import AlreadyExists, MetaStore, Table, log_event
 
 PRIVILEGES = ("read", "write")
 MAX_CACHED_KEYS = 10_000
@@ -145,14 +145,28 @@ class AccessStore:
             raise HTTPException(403, f"only the owner of {table.name!r} or an admin can do this")
 
     def grant(self, table: Table, principal: str, privilege: str, by: str) -> None:
-        self.meta.run_tx(lambda cur: cur.execute(
-            "UPSERT INTO grants (table_id, principal, privilege, granted_by) VALUES (%s, %s, %s, %s)",
-            (table.id, principal, privilege, by)))
+        def tx(cur) -> None:
+            cur.execute("INSERT INTO grants (table_id, principal, privilege, granted_by) VALUES (%s, %s, %s, %s) "
+                        "ON CONFLICT DO NOTHING", (table.id, principal, privilege, by))
+            if cur.rowcount:
+                log_event(cur, table.id, table.name, by, "grant", principal=principal, privilege=privilege)
 
-    def revoke(self, table: Table, principal: str, privilege: str) -> bool:
-        return self.meta.run_tx(lambda cur: cur.execute(
-            "DELETE FROM grants WHERE table_id = %s AND principal = %s AND privilege = %s",
-            (table.id, principal, privilege)).rowcount) > 0
+        self.meta.run_tx(tx)
+
+    def revoke(self, table: Table, principal: str, privilege: str, by: str | None = None) -> bool:
+        revoked = False
+
+        def tx(cur) -> bool:
+            nonlocal revoked
+            cur.execute("DELETE FROM grants WHERE table_id = %s AND principal = %s AND privilege = %s",
+                        (table.id, principal, privilege))
+            if cur.rowcount == 0:
+                return revoked  # by an earlier try whose answer got lost
+            revoked = True
+            log_event(cur, table.id, table.name, by, "revoke", principal=principal, privilege=privilege)
+            return True
+
+        return self.meta.run_tx(tx)
 
     def list_grants(self, table: Table) -> list[dict]:
         rows = self.meta._read("""SELECT principal, privilege, granted_by, granted_at FROM grants

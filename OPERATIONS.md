@@ -50,6 +50,26 @@ make up
 
 For alerts in Slack, set `ALERT_WEBHOOK` in `.env` to an incoming webhook URL and run `make monitoring` again. For Discord, use the webhook URL with `/slack` at the end. Alerts cover a service or database node that is down, data that does not become readable, failing requests, a missing backup, a full disk and a license that is about to end.
 
+## How long things are kept
+
+| What | Kept for | Setting |
+| --- | --- | --- |
+| Files replaced by a merge, which only older versions read | 10 minutes | `SUPERSTORE_GC_GRACE_SECONDS` |
+| The old content of a replaced table | 7 days | `SUPERSTORE_REPLACED_KEEP_DAYS` |
+| A retired table | 7 days, then it is deleted for good | `SUPERSTORE_RETIRED_KEEP_DAYS` |
+| A replacement that was never committed | 24 hours | |
+| Files that nothing refers to, for example after a crash | 24 hours | |
+
+The settings go in the environment of `compactor` in `docker-compose.yml`.
+
+A backup holds the current content of every table, including retired ones, but not older versions. So after a restore, a replaced table can only be rolled back by restoring an older backup.
+
+Never point two warehouses at the same bucket: each would delete files of the other that it does not know. For a week after a restore no unknown files are deleted, so that a wrong restore can be repeated.
+
+## Small writes
+
+Appends up to 32 KB (`SUPERSTORE_INLINE_BYTES`, as Parquet) are stored in CockroachDB until the compactor writes them into one file together, so they make no files of their own. A table that gets appends all the time is published at most 5 times per second (`SUPERSTORE_PUBLISH_RATE`); a lower rate makes fewer files, a higher one makes rows readable sooner. When 20,000 batches of a table wait to be published (`SUPERSTORE_MAX_PENDING`), further appends to it get a 429 until the compactor has caught up.
+
 ## CockroachDB license
 
 A cluster of several nodes without a license is limited to 5 open transactions after 7 days. Free licenses for small companies: https://cockroachlabs.cloud. Put the key in `.env` as `COCKROACH_LICENSE`, so that a new cluster gets it too.

@@ -36,6 +36,7 @@ def valid_ident(s: str) -> bool:
 class Column:
     name: str
     type: str
+    since: int = 0  # the table version that added it; 0 = there from the start
 
     def to_dict(self) -> dict[str, str]:
         return {"name": self.name, "type": self.type}
@@ -47,10 +48,34 @@ class Schema:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Schema":
-        return cls(tuple(Column(c["name"], c["type"]) for c in d["columns"]))
+        return cls(tuple(Column(c["name"], c["type"], c.get("since", 0)) for c in d["columns"]))
 
     def to_dict(self) -> dict[str, Any]:
         return {"columns": [c.to_dict() for c in self.columns]}
+
+    def to_storage(self) -> dict[str, Any]:
+        """Like to_dict, with what the metadata store needs on top."""
+        return {"columns": [c.to_dict() | ({"since": c.since} if c.since else {}) for c in self.columns]}
+
+    def at(self, version: int) -> "Schema":
+        """The columns the table had at a version."""
+        return Schema(tuple(c for c in self.columns if c.since <= version))
+
+    @property
+    def evolved(self) -> bool:
+        """Whether columns were added, so that older files may lack some."""
+        return any(c.since for c in self.columns)
+
+    def conform(self, t: pa.Table) -> pa.Table:
+        """A file's rows with exactly these columns. Columns the file is older
+        than become NULL. An unknown column is an error, never dropped."""
+        unknown = set(t.column_names) - {c.name for c in self.columns}
+        if unknown:
+            raise SchemaError(f"a data file has columns the schema lacks: {sorted(unknown)}")
+        want = self.arrow_schema()
+        have = set(t.column_names)
+        return pa.table({f.name: t[f.name] if f.name in have else pa.nulls(t.num_rows, f.type) for f in want},
+                        schema=want)
 
     def validate(self) -> None:
         if not self.columns:
@@ -95,7 +120,7 @@ class Schema:
     def select_empty(self) -> str:
         """A DuckDB SELECT that yields zero rows with this schema's columns.
         Used to expose a table that has no data files yet."""
-        parts = [f"NULL::{TYPES[c.type][0]} AS {c.name}" for c in self.columns]
+        parts = [f'NULL::{TYPES[c.type][0]} AS "{c.name}"' for c in self.columns]
         return "SELECT " + ", ".join(parts) + " WHERE false"
 
 

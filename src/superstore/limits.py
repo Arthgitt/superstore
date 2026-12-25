@@ -35,6 +35,8 @@ class Limits:
 
     max_append_bytes: int = 64 << 20      # one append request
     max_query_bytes: int = 1 << 20        # one request to the read gateway
+    inline_bytes: int = 32 << 10          # appends up to this size (as Parquet) make no object of their own
+    max_pending: int = 20_000             # batches of one table that wait for the compactor
     write_rate: float = 500.0             # requests per second and principal
     read_rate: float = 100.0
     bad_key_rate: float = 5.0             # wrong API keys per second and address

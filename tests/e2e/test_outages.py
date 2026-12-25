@@ -11,6 +11,7 @@ only run when asked to:
 from __future__ import annotations
 
 import os
+import random
 import subprocess
 import threading
 import time
@@ -65,8 +66,8 @@ def wait_healthy(stack, timeout: float = 90) -> None:
 class Load:
     """Writers that append without retrying, and keep track of every answer."""
 
-    def __init__(self, stack, table: str, writers: int = 8):
-        self.stack, self.table = stack, table
+    def __init__(self, stack, table: str, writers: int = 8, rows: int = ROWS):
+        self.stack, self.table, self.rows = stack, table, rows
         self.acked: list[str] = []
         self.failed: dict[str, int | str] = {}  # batch -> HTTP status, or the exception's name
         self.slowest = 0.0
@@ -91,9 +92,12 @@ class Load:
             i = 0
             while not self._stop.is_set():
                 key, i = f"w{w}-{i}", i + 1
+                body = batch(key, self.rows, 1)
+                for row in body["rows"]:
+                    row["px"] = random.random()  # does not compress
                 start = time.monotonic()
                 try:
-                    r = client.post(f"{self.stack.write}/v1/tables/{self.table}/append", json=batch(key, ROWS, 1))
+                    r = client.post(f"{self.stack.write}/v1/tables/{self.table}/append", json=body)
                     status = r.status_code
                 except httpx.HTTPError as e:
                     status = type(e).__name__
@@ -116,9 +120,14 @@ def check_nothing_lost(stack, load: Load) -> None:
     with the same key stores it exactly once."""
     print("\n" + load.report())
     for key in load.failed:
-        stack.append(load.table, key, ROWS, 1)
-    stack.compactor().compact_pending()
-    assert stack.rows_per_batch(load.table) == {k: ROWS for k in [*load.acked, *load.failed]}
+        stack.append(load.table, key, load.rows, 1)
+    # The compactor that was just told to stop may still win the race for a
+    # batch, so once is not always enough.
+    deadline = time.monotonic() + 30
+    while (t := stack.meta.get_table(load.table)).visible_seq < t.last_seq and time.monotonic() < deadline:
+        stack.compactor().compact_pending()
+        time.sleep(0.1)
+    assert stack.rows_per_batch(load.table) == {k: load.rows for k in [*load.acked, *load.failed]}
 
 
 @pytest.mark.parametrize("node", ["roach1", "roach2", "roach3"])
@@ -174,11 +183,28 @@ def test_lost_quorum(stack):
     assert set(load.failed.values()) <= {503}
 
 
+def test_small_appends_do_not_need_the_object_store(stack):
+    """Their bytes are in the metadata store, and are published once the
+    object store is back."""
+    table = stack.new_table()
+    _, stop = stack.compactor().run_in_thread()
+    with Load(stack, table) as load:
+        with outage(stack, "s3"):
+            time.sleep(1)
+            before = len(load.acked)
+            time.sleep(8)
+            assert len(load.acked) > before
+        time.sleep(1)
+    stop.set()
+    check_nothing_lost(stack, load)
+    assert not load.failed
+
+
 def test_killed_object_store(stack):
     """Files cannot be stored, so appends must fail and leave nothing behind."""
     table = stack.new_table()
     _, stop = stack.compactor().run_in_thread()
-    with Load(stack, table) as load:
+    with Load(stack, table, rows=6000) as load:
         with outage(stack, "s3"):
             time.sleep(1)
             before = len(load.acked)

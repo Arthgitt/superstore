@@ -36,8 +36,8 @@ class Lineage:
         self._lock = threading.Lock()
 
     def _shadow_file(self, conn: duckdb.DuckDBPyConnection, table: Table) -> str:
-        # Schemas never change after creation, so one file per table id is enough.
-        path = os.path.join(self.dir, f"t{table.id}.parquet")
+        # Columns are only ever added, so their number says which schema this is.
+        path = os.path.join(self.dir, f"t{table.id}_{len(table.schema.columns)}.parquet")
         if not os.path.exists(path):
             cols = ", ".join(f"NULL::{TYPES[c.type][0]} AS t{table.id}__{c.name}" for c in table.schema.columns)
             tmp = f"{path}.{threading.get_ident()}.tmp"
@@ -57,13 +57,13 @@ class Lineage:
         try:
             for t in tables:
                 path = self._shadow_file(conn, t)
-                select = ", ".join(f"t{t.id}__{c.name} AS {c.name}" for c in t.schema.columns)
-                conn.execute(f"CREATE OR REPLACE TEMP VIEW {t.name} AS SELECT {select} FROM read_parquet('{path}')")
+                select = ", ".join(f't{t.id}__{c.name} AS "{c.name}"' for c in t.schema.columns)
+                conn.execute(f"CREATE OR REPLACE TEMP VIEW \"{t.name}\" AS SELECT {select} FROM read_parquet('{path}')")
                 names.append(t.name)
             plan = conn.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchall()[0][1]
         finally:
             for n in names:
-                conn.execute(f"DROP VIEW IF EXISTS {n}")
+                conn.execute(f'DROP VIEW IF EXISTS "{n}"')
 
         used: dict[str, set[str]] = {t.name: set() for t in tables}
         known = {t.id: {c.name for c in t.schema.columns} for t in tables}

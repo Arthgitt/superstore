@@ -3,12 +3,24 @@ See conftest.py."""
 
 from __future__ import annotations
 
+import dataclasses
 import time
 
 import pytest
 from botocore.exceptions import ClientError
 
+from conftest import _serve
+from superstore import write_api
+from superstore.limits import Limits
 from superstore.meta import VersionExpired
+
+
+@pytest.fixture(scope="module")
+def stack(stack):
+    """Like the shared one, but every append makes a staging file."""
+    url, server = _serve(write_api.create_app(stack.meta, stack.blobs, limits=Limits(inline_bytes=0)))
+    yield dataclasses.replace(stack, write=url)
+    server.should_exit = True
 
 
 def exists(stack, key: str) -> bool:
