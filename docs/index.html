@@ -19,7 +19,7 @@
   </nav>
   <div class="split">
     <div class="pitch">
-      <h1>I built a small data warehouse, then made its commits 3.2x faster.</h1>
+      <h1>I built a small data warehouse, then made its commits 3.3x faster.</h1>
       <p>Many programs write to it at once, a worker crash never loses a row, and anyone can query it with SQL. It is written in Python on CockroachDB, Parquet and DuckDB.</p>
       <p class="go"><a class="btn" href="#race">Try the three demos</a><a class="btn plain" href="https://github.com/Arthgitt/superstore">Read the code</a></p>
     </div>
@@ -28,8 +28,8 @@
       <div class="rail"></div>
       <div class="tag">
         <p>Commits per second to one table, 64 writers</p>
-        <div><s>1,940</s><b>6,268</b></div>
-        <p class="fine">p99 wait: was 59.7 ms, now 20.1 ms</p>
+        <div><s>1,940</s><b>6,454</b></div>
+        <p class="fine">p99 wait: was 59.7 ms, now 17.5 ms</p>
       </div>
     </div>
   </div>
@@ -111,23 +111,41 @@
       <div class="bars" id="bars"></div>
     </div>
     <div class="find">
-      <p><b>7.35 of 8</b> processor cores were busy just running the database with 100 tables. There was almost nothing left to go faster with.</p>
-      <p><b>4x</b> more processor time for each commit than with one table. The database's counters point to extra cleanup for each separate transaction, but I haven't proven that part.</p>
+      <p><b>7.2 of 8</b> processor cores were busy just running the database with 100 tables. There was little left to go faster with.</p>
+      <p><b>3x</b> more processor time for each commit than plain commits to one table. The database's counters point to extra cleanup for each separate transaction, but I haven't proven that part.</p>
     </div>
   </div>
   <div class="cores">
     <h3>With more cores, 100 tables could win</h3>
     <p>More cores can't remove the line at a single till. They can staff more tills, because writes to different tables don't wait for each other.</p>
     <div id="cores"></div>
-    <p class="fine">These are cores for the database alone. Only the first row is measured. The other two are estimates that assume each commit keeps costing the same 5.4 ms of processor time. I haven't tested a bigger machine.</p>
+    <p class="fine">These are cores for the database alone. Only the first row is measured. The other two are estimates that assume each commit keeps costing the same 5 ms of processor time. I haven't tested a bigger machine.</p>
   </div>
-  <p class="note">64 writers on a Google Cloud c2d-standard-8 running all three CockroachDB nodes and the benchmark. The thick bars are the current code and the thin bars are the code before the last round of work. Each figure is the median of three rounds. The rounds vary: the 6,268 result came from 4,071, 6,268 and 8,209. This measures the commit step alone, not the file upload before it.</p>
+  <p class="note">64 writers on a Google Cloud c2d-standard-8 running all three CockroachDB nodes and the benchmark. The thick bars are the current code and the thin bars are an earlier version, from before I sped up the commit itself. Each figure is the median of three rounds. The rounds vary: the 6,454 result came from 4,412, 6,454 and 7,484. This measures the commit step alone. Whole writes are timed in the next part.</p>
+</section>
+
+<section class="band board" id="small">
+  <div class="head">
+    <h2>Ten items or fewer? Use the express lane</h2>
+    <p>Every write used to be uploaded as a file of its own before it was committed, even one with ten rows. Now a write of up to 32 KB goes into the database together with its commit, and the compactor saves many of them to one file later.</p>
+  </div>
+  <div class="facts">
+    <div>
+      <h3>Whole writes per second</h3>
+      <div class="bars" id="smallBars"></div>
+    </div>
+    <div class="find">
+      <p><b>9.9 ms</b> for one writer to store 10 rows, from sending the request to getting the answer. It was 16.5 ms.</p>
+      <p><b>135 ms</b> until readers can see a new row. It was 70 ms. That is the price of publishing a busy table at most five times a second, which keeps the number of files low.</p>
+    </div>
+  </div>
+  <p class="note">Same machine as above. The thick bars store small writes in the database, and the thin bars are the same code with that turned off. Each figure is the median of three rounds. These are far below the commit numbers above because each write also goes through a single write API process that reads and checks its rows. The gain shrinks as writes grow: with 64 writers at 22 KB, the storing step on its own was slower than uploading, 302 against 387 per second, so 32 KB may be too high a limit.</p>
 </section>
 
 <section class="band" id="how">
   <h2>What's in the building</h2>
   <div class="parts">
-    <div><h3>Write API</h3><p>Checks each batch against the table's schema, uploads it as Parquet, then commits it with the next sequence number. Retries never store a batch twice.</p><em>FastAPI, PyArrow</em></div>
+    <div><h3>Write API</h3><p>Checks each batch against the table's schema, then commits it with the next sequence number. Batches up to 32 KB are stored in the database with the commit, and larger ones are uploaded as Parquet first. Retries never store a batch twice.</p><em>FastAPI, PyArrow</em></div>
     <div><h3>Metadata</h3><p>Tables, versions, files, permissions and the read log. Every commit is copied across three nodes.</p><em>CockroachDB</em></div>
     <div><h3>Compactor</h3><p>Merges small batches into bigger files and publishes each result as a new version of the table.</p><em>Python, S3 storage</em></div>
     <div><h3>Read gateway</h3><p>The only way in for readers. It checks permission for each table and logs which columns every query used.</p><em>DuckDB</em></div>

@@ -128,7 +128,7 @@ th { border-bottom: 3px solid var(--ink); font-weight: 600; } .num { text-align:
 .receipt strong { display: block; font: 900 64px/1 Archivo, sans-serif; font-stretch: 62%; margin-top: 8px; }
 
 /* numbers */
-.sun { background: var(--sun); }
+.sun { background: var(--sun); } .board { background: var(--board); }
 .facts { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: clamp(28px, 4vw, 64px); }
 .bars { display: grid; gap: 20px; }
 .bars h3 { font-size: 20px; margin-bottom: 6px; }
@@ -146,7 +146,7 @@ th { border-bottom: 3px solid var(--ink); font-weight: 600; } .num { text-align:
 #cores b { font-stretch: 72%; font-weight: 850; font-size: 25px; line-height: 1.1; }
 #cores span { display: flex; flex-wrap: wrap; gap: 5px; }
 #cores i { width: 15px; height: 20px; border: 2px dashed var(--sun); border-radius: 3px; }
-#cores .real i { border: 0; background: var(--sun); } #cores .real i:last-child { background: linear-gradient(90deg, var(--sun) 35%, #5a5344 35%); }
+#cores .real i { border: 0; background: var(--sun); } #cores .real i:last-child { background: linear-gradient(90deg, var(--sun) 20%, #5a5344 20%); }
 
 /* parts */
 .parts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 28px; margin-top: 32px; }

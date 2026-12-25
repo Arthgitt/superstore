@@ -26,8 +26,8 @@ const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
 {
   const SLOW = 300, N = [1, 4, 16, 64];
   const M = {
-    plain: [[955.4, 2.2, 1], [3036.9, 2.7, 1], [3101.2, 13.1, 1], [3626.3, 51.6, 1]],
-    group: [[503.6, 2.9, 1], [934.1, 6.5, 2], [3582.4, 6.7, 8], [6268, 20.1, 31.5]],
+    plain: [[765.1, 2.6, 1], [2410.9, 3.4, 1], [2772.3, 13.8, 1], [3160.6, 56.1, 1]],
+    group: [[425, 3.9, 1], [853.6, 7.1, 2], [3073.6, 7.4, 8], [6454.4, 17.5, 31.5]],
   };
   const goods = ["#d5191c", "#ffd21c", "#cf9550", "#17130d", "#fff"];
   const lanes = [["plain", $("lanePlain")], ["group", $("laneGroup")]].map(([mode, el]) => ({ mode, el, cv: el.querySelector("canvas") }));
@@ -273,11 +273,12 @@ const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
   $("query").value = RECORDED[0].sql; mark(); show({ ...RECORDED[0].result, version: 4 }, false);
 }
 
-/* Measured commits per second at 64 writers: before and after the last round of work. */
+/* Measured rates as [name, before, now]. The first row is the longest bar. */
 {
-  const rows = [["One table, group commit", 4983, 6268], ["One table, plain", 1940, 3626], ["100 tables, plain", 811, 1366], ["100 tables, group commit", 730, 1139]];
-  $("bars").innerHTML = rows.map(([n, a, b], i) => `<div><h3>${n}</h3><div class="bar${i ? "" : " top"}"><i style="width:${(b / 6268) * 100}%"></i><span>${fmt(b)}/s</span></div><div class="bar old"><i style="width:${(a / 6268) * 100}%"></i><span>was ${fmt(a)}</span></div></div>`).join("");
-  // Database cores needed for 100 tables: 7.35 measured, the rest scaled from it.
-  const need = [[7.35, 1366, "", "100 tables today"], [19.5, 3626, "About ", "to match one table, plain"], [33.7, 6268, "About ", "to match one table, group commit"]];
+  const bars = (id, rows, top) => ($(id).innerHTML = rows.map(([n, a, b], i) => `<div><h3>${n}</h3><div class="bar${top && !i ? " top" : ""}"><i style="width:${(b / rows[0][2]) * 100}%"></i><span>${fmt(b)}/s</span></div><div class="bar old"><i style="width:${(a / rows[0][2]) * 100}%"></i><span>was ${fmt(a)}</span></div></div>`).join(""));
+  bars("bars", [["One table, group commit", 4983, 6454], ["One table, plain", 1940, 3161], ["100 tables, plain", 811, 1443], ["100 tables, group commit", 730, 1169]], true);
+  bars("smallBars", [["10 rows (1.6 KB), 64 writers", 146, 291], ["10 rows (1.6 KB), 1 writer", 58, 94], ["800 rows (22 KB), 64 writers", 85, 110], ["800 rows (22 KB), 1 writer", 46, 62]]);
+  // Database cores needed for 100 tables: 7.2 measured, the rest scaled from it at 5 ms per commit.
+  const need = [[7.2, 1443, "", "100 tables today"], [15.8, 3161, "About ", "to match one table, plain"], [32, 6454, "About ", "to match one table, group commit"]];
   $("cores").innerHTML = need.map(([c, rate, about, what], i) => `<div${i ? "" : ' class="real"'}><b>${about}${i ? Math.round(c) : c} cores</b><span aria-hidden="true">${"<i></i>".repeat(Math.ceil(c))}</span><p>${fmt(rate)}/s, ${what}</p></div>`).join("");
 }
